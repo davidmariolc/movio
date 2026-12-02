@@ -1,0 +1,8 @@
+packages:
+  - apps/web
+  - tests/e2e
+minimumReleaseAgeExclude:
+  - '@playwright/test@1.65.2'
+  - playwright-core@1.65.2
+  - playwright@1.65.2
+  - vite@8.4.1
