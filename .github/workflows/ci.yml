@@ -16,20 +16,6 @@ jobs:
     defaults:
       run:
         working-directory: apps/api
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_DB: movio_test
-          POSTGRES_USER: movio
-          POSTGRES_PASSWORD: movio_ci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U movio -d movio_test"
-          --health-interval 3s
-          --health-timeout 3s
-          --health-retries 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -46,9 +32,21 @@ jobs:
           uv run --locked ruff check .
           uv run --locked ruff format --check .
           uv run --locked pyright
-      - run: uv run --locked pytest
-        env:
-          TEST_DATABASE_URL: postgresql://movio:movio_ci@127.0.0.1:5432/movio_test
+      - name: Probar la API con PostgreSQL temporal
+        working-directory: .
+        shell: bash
+        run: |
+          export COMPOSE_PROJECT_NAME="movio-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          POSTGRES_USER="ci_${GITHUB_RUN_ID}"
+          POSTGRES_DB="$POSTGRES_USER"
+          POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          export POSTGRES_USER POSTGRES_DB POSTGRES_PASSWORD
+          printf '::add-mask::%s\n' "$POSTGRES_PASSWORD"
+          export TEST_DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:${MOVIO_POSTGRES_PORT:-5432}/${POSTGRES_DB}"
+
+          trap 'docker compose down --volumes' EXIT
+          docker compose up -d --wait db
+          (cd apps/api && uv run --locked pytest)
 
   web:
     name: Web
