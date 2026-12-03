@@ -1,8 +1,8 @@
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { useForm } from "react-hook-form";
 import type { FieldValues, UseFormRegisterReturn } from "react-hook-form";
-import { Link, useNavigate } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 import * as z from "zod";
 
 import { Button } from "@/components/ui/button";
@@ -23,22 +23,27 @@ const emailSchema = z.object({
 const loginSchema = emailSchema.extend({
   password: z.string().min(1, "Introduce tu contraseña."),
 });
+const newPasswordFields = z.object({
+  password: z.string().refine((value) => {
+    const characterCount = [...value].length;
+    return characterCount >= 15 && characterCount <= 128;
+  }, "Usa entre 15 y 128 caracteres."),
+  password_confirmation: z.string(),
+});
+const passwordsMatch = ({
+  password,
+  password_confirmation: confirmation,
+}: z.infer<typeof newPasswordFields>) => password === confirmation;
+const confirmationError = {
+  message: "Las contraseñas deben coincidir.",
+  path: ["password_confirmation"],
+};
 const registerSchema = emailSchema
-  .extend({
-    password: z.string().refine((value) => {
-      const characterCount = [...value].length;
-      return characterCount >= 15 && characterCount <= 128;
-    }, "Usa entre 15 y 128 caracteres."),
-    password_confirmation: z.string(),
-  })
-  .refine(
-    ({ password, password_confirmation: confirmation }) =>
-      password === confirmation,
-    {
-      message: "Las contraseñas deben coincidir.",
-      path: ["password_confirmation"],
-    }
-  );
+  .extend(newPasswordFields.shape)
+  .refine(passwordsMatch, confirmationError);
+const resetSchema = newPasswordFields.refine(passwordsMatch, confirmationError);
+const recoveryPath = "/recuperar-contrasena";
+const resetPath = "/restablecer-contrasena";
 const verificationNotice =
   "Si corresponde, recibirás un enlace de verificación por correo.";
 
@@ -79,16 +84,24 @@ const useAccountForm = <Values extends FieldValues>(
   const [feedback, setFeedback] = useState("");
   const [verificationRequired, setVerificationRequired] = useState(false);
 
-  const submit = (route: string, onSuccess: () => void) =>
+  const submit = (
+    route: string,
+    onSuccess: () => void,
+    options?: {
+      payload?: Record<string, string>;
+      onRequestError?: (error: AuthRequestError) => void;
+    }
+  ) =>
     form.handleSubmit(async (values) => {
       setFeedback("");
       setVerificationRequired(false);
       try {
-        await authRequest(route, values);
+        await authRequest(route, { ...values, ...options?.payload });
         onSuccess();
       } catch (error) {
         if (error instanceof AuthRequestError) {
           setVerificationRequired(error.code === "verification_required");
+          options?.onRequestError?.(error);
           for (const [name, message] of Object.entries(error.fields)) {
             if (
               name === "email" ||
@@ -107,7 +120,7 @@ const useAccountForm = <Values extends FieldValues>(
       }
     });
 
-  return { feedback, form, submit, verificationRequired };
+  return { feedback, form, setFeedback, submit, verificationRequired };
 };
 
 export const RegistrationPage = () => {
@@ -213,9 +226,14 @@ export const LoginPage = () => {
           </Button>
         </FieldGroup>
       </form>
-      <Link className={authLinkClass} to="/registro">
-        Crear cuenta
-      </Link>
+      <div className="flex flex-wrap gap-x-4 gap-y-2 text-sm">
+        <Link className={authLinkClass} to={recoveryPath}>
+          Olvidé mi contraseña
+        </Link>
+        <Link className={authLinkClass} to="/registro">
+          Crear cuenta
+        </Link>
+      </div>
     </AuthLayout>
   );
 };
@@ -249,5 +267,150 @@ export const ResendForm = () => {
         </Button>
       </FieldGroup>
     </form>
+  );
+};
+
+export const RecoveryPage = () => {
+  const { feedback, form, submit } = useAccountForm(emailSchema);
+  const [accepted, setAccepted] = useState(false);
+  const { errors, isSubmitting } = form.formState;
+
+  return (
+    <AuthLayout title="Recuperar contraseña">
+      {accepted ? (
+        <output className="block text-sm">
+          Si corresponde, recibirás un enlace para restablecer tu contraseña.
+        </output>
+      ) : (
+        <form
+          noValidate
+          onSubmit={submit("password-recovery/request", () =>
+            setAccepted(true)
+          )}
+        >
+          <FieldGroup>
+            <AuthField
+              autoComplete="email"
+              error={errors.email?.message}
+              field={form.register("email")}
+              label="Correo electrónico"
+              type="email"
+            />
+            {feedback ? <AuthErrorMessage message={feedback} /> : null}
+            <Button className="w-full" disabled={isSubmitting} type="submit">
+              {isSubmitting ? "Enviando solicitud…" : "Enviar enlace"}
+            </Button>
+          </FieldGroup>
+        </form>
+      )}
+      <Link className={authLinkClass} to="/iniciar-sesion">
+        Iniciar sesión
+      </Link>
+    </AuthLayout>
+  );
+};
+
+export const ResetPasswordPage = () => {
+  const { hash } = useLocation();
+  const { feedback, form, setFeedback, submit } = useAccountForm(resetSchema);
+  const clearFields = form.reset;
+  const [token, setToken] = useState(() =>
+    new URLSearchParams(hash.slice(1)).get("token")
+  );
+  const [changed, setChanged] = useState(false);
+  const { errors, isSubmitting } = form.formState;
+
+  useLayoutEffect(() => {
+    const takeFragment = () => {
+      const { pathname, search, hash: fragment } = window.location;
+      if (pathname !== resetPath || !fragment) {
+        return null;
+      }
+      window.history.replaceState(window.history.state, "", pathname + search);
+      return new URLSearchParams(fragment.slice(1)).get("token");
+    };
+
+    takeFragment();
+    const onHashChange = () => {
+      const nextToken = takeFragment();
+      if (nextToken) {
+        setToken(nextToken);
+        setChanged(false);
+        setFeedback("");
+        clearFields();
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [clearFields, setFeedback]);
+
+  const reset = token
+    ? submit(
+        "password-recovery/confirm",
+        () => {
+          setToken(null);
+          setChanged(true);
+        },
+        {
+          payload: { token },
+          onRequestError: (error) => {
+            if (error.code === "invalid_recovery_link" || error.fields.token) {
+              setToken(null);
+              clearFields();
+            }
+          },
+        }
+      )
+    : undefined;
+
+  return (
+    <AuthLayout
+      title={changed ? "Contraseña actualizada" : "Restablecer contraseña"}
+    >
+      {changed ? (
+        <output className="block text-sm">
+          Ya puedes iniciar sesión con tu contraseña nueva.
+        </output>
+      ) : null}
+      {!changed && reset ? (
+        <form noValidate onSubmit={reset}>
+          <FieldGroup>
+            <AuthField
+              autoComplete="new-password"
+              error={errors.password?.message}
+              field={form.register("password")}
+              label="Contraseña nueva"
+              type="password"
+            />
+            <AuthField
+              autoComplete="new-password"
+              error={errors.password_confirmation?.message}
+              field={form.register("password_confirmation")}
+              label="Confirmar contraseña"
+              type="password"
+            />
+            {feedback ? <AuthErrorMessage message={feedback} /> : null}
+            <Button className="w-full" disabled={isSubmitting} type="submit">
+              {isSubmitting ? "Guardando contraseña…" : "Guardar contraseña"}
+            </Button>
+          </FieldGroup>
+        </form>
+      ) : null}
+      {!changed && !reset ? (
+        <>
+          <AuthErrorMessage
+            message={
+              feedback || "Este enlace no es válido o ya no está disponible."
+            }
+          />
+          <Link className={authLinkClass} to={recoveryPath}>
+            Solicitar otro enlace
+          </Link>
+        </>
+      ) : null}
+      <Link className={authLinkClass} to="/iniciar-sesion">
+        Iniciar sesión
+      </Link>
+    </AuthLayout>
   );
 };

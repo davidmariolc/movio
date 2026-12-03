@@ -20,9 +20,11 @@ from app.features.auth.models import (
 from app.settings import Settings
 
 TOKEN_LIFETIME = timedelta(hours=24)
+RECOVERY_LIFETIME = timedelta(minutes=30)
 SESSION_LIFETIME = timedelta(days=30)
 SESSION_IDLE_TIMEOUT = timedelta(days=7)
 VERIFY_PURPOSE = "verify_email"
+RECOVERY_PURPOSE = "reset_password"
 
 
 class AuthError(Exception):
@@ -48,10 +50,10 @@ def unauthorized() -> AuthError:
     return AuthError(401, "session_required", "Inicia sesión para continuar.")
 
 
-def invalid_link() -> AuthError:
+def invalid_link(code: str = "invalid_verification_link") -> AuthError:
     return AuthError(
         400,
-        "invalid_verification_link",
+        code,
         "Este enlace no es válido o ya no está disponible.",
     )
 
@@ -71,12 +73,12 @@ class AuthService:
         self.passwords = PasswordHash.recommended()
         self.reference_hash = self.passwords.hash(token_urlsafe(32))
 
-    def _quota(self, email_key: str, ip: str, *, login: bool = False) -> None:
+    def _quota(self, email_key: str, ip: str, policy: str = "verification") -> None:
         now = self.clock()
-        seconds = 900 if login else 3600
+        seconds = 900 if policy == "login" else 3600
         start = datetime.fromtimestamp(int(now.timestamp()) // seconds * seconds, UTC)
         end = start + timedelta(seconds=seconds)
-        if login:
+        if policy == "login":
             limits = (
                 ("login_ip", ip, self.settings.login_ip_limit),
                 (
@@ -84,6 +86,11 @@ class AuthService:
                     f"{email_key}\n{ip}",
                     self.settings.login_email_ip_limit,
                 ),
+            )
+        elif policy == "recovery":
+            limits = (
+                ("recovery_ip", ip, self.settings.recovery_ip_limit),
+                ("recovery_email", email_key, self.settings.recovery_email_limit),
             )
         else:
             limits = (
@@ -130,6 +137,11 @@ class AuthService:
             )
 
     def _enqueue_verification(self, session: Session, user_id: UUID) -> None:
+        self._enqueue_email(session, user_id, VERIFY_PURPOSE, TOKEN_LIFETIME)
+
+    def _enqueue_email(
+        self, session: Session, user_id: UUID, purpose: str, lifetime: timedelta
+    ) -> None:
         token = token_urlsafe(32)
         token_digest = digest(token)
         now = self.clock()
@@ -137,8 +149,8 @@ class AuthService:
             VerificationToken(
                 digest=token_digest,
                 user_id=user_id,
-                purpose=VERIFY_PURPOSE,
-                expires_at=now + TOKEN_LIFETIME,
+                purpose=purpose,
+                expires_at=now + lifetime,
             )
         )
         session.flush()
@@ -216,18 +228,73 @@ class AuthService:
                 .values(consumed_at=now)
             )
 
+    def request_recovery(self, email: str, ip: str) -> None:
+        email_key = email.casefold()
+        self._quota(email_key, ip, "recovery")
+        with self.db.begin() as session:
+            user_id = session.scalar(
+                select(Account.id).where(Account.email_key == email_key)
+            )
+            if user_id is not None:
+                self._enqueue_email(
+                    session, user_id, RECOVERY_PURPOSE, RECOVERY_LIFETIME
+                )
+
+    def reset_password(self, token: str, password: str) -> None:
+        token_digest = digest(token)
+        with self.db.begin() as session:
+            owner = (
+                select(VerificationToken.user_id)
+                .where(
+                    VerificationToken.digest == token_digest,
+                    VerificationToken.purpose == RECOVERY_PURPOSE,
+                )
+                .scalar_subquery()
+            )
+            account = session.scalar(
+                select(Account).where(Account.id == owner).with_for_update()
+            )
+            recovery = session.get(VerificationToken, token_digest)
+            now = self.clock()
+            if (
+                account is None
+                or recovery is None
+                or recovery.consumed_at is not None
+                or recovery.expires_at <= now
+            ):
+                raise invalid_link("invalid_recovery_link")
+            account.password_hash = self.passwords.hash(password)
+            recovery.consumed_at = now
+            session.execute(
+                update(LoginSession)
+                .where(
+                    LoginSession.user_id == account.id,
+                    LoginSession.revoked_at.is_(None),
+                )
+                .values(revoked_at=now)
+            )
+
     def login(self, email: str, password: str, ip: str) -> str:
         email_key = email.casefold()
-        self._quota(email_key, ip, login=True)
+        self._quota(email_key, ip, "login")
         with self.db.begin() as session:
-            account = session.scalar(
-                select(Account).where(Account.email_key == email_key)
-            )
+            credentials = session.execute(
+                select(Account.id, Account.password_hash).where(
+                    Account.email_key == email_key
+                )
+            ).one_or_none()
             password_hash = (
-                account.password_hash if account is not None else self.reference_hash
+                credentials.password_hash if credentials else self.reference_hash
             )
             matches = self.passwords.verify(password, password_hash)
-            if account is None or not matches:
+            account = None
+            if matches and credentials is not None:
+                account = session.scalar(
+                    select(Account)
+                    .where(Account.id == credentials.id)
+                    .with_for_update()
+                )
+            if account is None or account.password_hash != password_hash:
                 raise AuthError(
                     401,
                     "invalid_credentials",
@@ -251,28 +318,50 @@ class AuthService:
             )
             return token
 
-    def require_verified_session(self, token: str | None) -> UUID:
+    def require_verified_session(
+        self, token: str | None, *, record_activity: bool = False
+    ) -> UUID:
         if not token or len(token) != 43:
             raise unauthorized()
         now = self.clock()
+        valid_session = (
+            LoginSession.digest == digest(token),
+            LoginSession.revoked_at.is_(None),
+            LoginSession.created_at > now - SESSION_LIFETIME,
+            LoginSession.last_activity_at > now - SESSION_IDLE_TIMEOUT,
+            LoginSession.user_id.in_(
+                select(Account.id).where(Account.verified_at.is_not(None))
+            ),
+        )
         with self.db.begin() as session:
-            verified_accounts = select(Account.id).where(
-                Account.verified_at.is_not(None)
-            )
-            user_id = session.scalar(
+            if record_activity:
+                user_id = session.scalar(
+                    update(LoginSession)
+                    .where(*valid_session)
+                    .values(
+                        last_activity_at=func.greatest(
+                            LoginSession.last_activity_at, now
+                        )
+                    )
+                    .returning(LoginSession.user_id)
+                )
+            else:
+                user_id = session.scalar(
+                    select(LoginSession.user_id).where(*valid_session)
+                )
+            if user_id is None:
+                raise unauthorized()
+            return user_id
+
+    def logout(self, token: str | None) -> None:
+        if not token or len(token) != 43:
+            return
+        with self.db.begin() as session:
+            session.execute(
                 update(LoginSession)
                 .where(
                     LoginSession.digest == digest(token),
                     LoginSession.revoked_at.is_(None),
-                    LoginSession.created_at > now - SESSION_LIFETIME,
-                    LoginSession.last_activity_at > now - SESSION_IDLE_TIMEOUT,
-                    LoginSession.user_id.in_(verified_accounts),
                 )
-                .values(
-                    last_activity_at=func.greatest(LoginSession.last_activity_at, now)
-                )
-                .returning(LoginSession.user_id)
+                .values(revoked_at=self.clock())
             )
-            if user_id is None:
-                raise unauthorized()
-            return user_id

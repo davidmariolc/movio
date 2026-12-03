@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { type APIRequestContext, expect, test } from "@playwright/test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type APIRequestContext, type Page, expect, test } from "@playwright/test";
 
 const mailpitUrl = process.env.MOVIO_MAILPIT_URL;
 const password = "Contraseña sintética para Movio 🔐";
@@ -11,7 +14,16 @@ interface CapturedMessage {
 
 const verificationLink = /https?:\/\/[^\s]+\/verificar-correo#token=[\w-]{43}/u;
 
-const linksFor = async (request: APIRequestContext, email: string) => {
+const recoveryLink = /https?:\/\/[^\s]+\/restablecer-contrasena#token=[\w-]{43}/u;
+const authPath = "/api/v1/auth";
+const sessionPath = `${authPath}/session`;
+const newPassword = "Contraseña recuperada para Movio 🔑";
+
+const linksFor = async (
+  request: APIRequestContext,
+  email: string,
+  pattern = verificationLink
+) => {
   const response = await request.get(`${mailpitUrl}/api/v1/messages`);
   expect(response.ok()).toBe(true);
   const inbox: { messages: CapturedMessage[] | null } = await response.json();
@@ -23,7 +35,7 @@ const linksFor = async (request: APIRequestContext, email: string) => {
       const message = await request.get(`${mailpitUrl}/api/v1/message/${ID}`);
       expect(message.ok()).toBe(true);
       const content: { Text: string } = await message.json();
-      return content.Text.match(verificationLink)?.[0] ?? "";
+      return content.Text.match(pattern)?.[0] ?? "";
     })
   );
 };
@@ -114,4 +126,122 @@ test("registra, recibe dos enlaces, verifica con el primero y accede a la entrad
   expect(await context.cookies()).toEqual(expect.arrayContaining([
     expect.objectContaining({ name: "movio_session", httpOnly: true, sameSite: "Lax" }),
   ]));
+});
+
+
+const verifiedAccount = async (page: Page, request: APIRequestContext) => {
+  const email = `cuenta-${randomUUID()}@example.com`;
+  await page.goto("/registro");
+  await page.getByLabel("Correo electrónico").fill(email);
+  await page.getByLabel("Contraseña", { exact: true }).fill(password);
+  await page.getByLabel("Confirmar contraseña").fill(password);
+  await page.getByRole("button", { name: "Crear cuenta" }).click();
+  await expect.poll(() => linksFor(request, email).then((links) => links.length)).toBe(1);
+  const [link] = await linksFor(request, email);
+  expect(link).toMatch(verificationLink);
+  await page.goto(link);
+  await page.getByRole("button", { name: "Verificar correo", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Correo verificado" })).toBeVisible();
+  return email;
+};
+
+const login = async (page: Page, email: string, currentPassword = password) => {
+  await page.goto("/iniciar-sesion");
+  await page.getByLabel("Correo electrónico").fill(email);
+  await page.getByLabel("Contraseña", { exact: true }).fill(currentPassword);
+  await page.getByRole("button", { name: "Iniciar sesión" }).click();
+};
+
+test("cierra solo la sesión actual y al recuperar revoca las dos sesiones abiertas", async ({
+  baseURL, browser, page, request,
+}) => {
+  test.skip(!mailpitUrl, "Define MOVIO_MAILPIT_URL para incluir el flujo de cuenta.");
+  const email = await verifiedAccount(page, request);
+  const otherContext = await browser.newContext({ baseURL });
+  try {
+    const other = await otherContext.newPage();
+    await login(page, email);
+    await expect(page.getByRole("heading", { name: "Tu tablero" })).toBeVisible();
+    await login(other, email);
+    await expect(other.getByRole("heading", { name: "Tu tablero" })).toBeVisible();
+
+    await page.getByRole("button", { name: "Cerrar sesión" }).click();
+    await expect(page).toHaveURL(/\/iniciar-sesion$/u);
+    expect((await page.request.get(sessionPath)).status()).toBe(401);
+    expect((await other.request.get(sessionPath)).status()).toBe(204);
+
+    await login(page, email);
+    await expect(page.getByRole("heading", { name: "Tu tablero" })).toBeVisible();
+    await page.goto("/iniciar-sesion");
+    await page.getByRole("link", { name: "Olvidé mi contraseña" }).click();
+    await expect(page.getByRole("heading", { name: "Recuperar contraseña" })).toBeVisible();
+    await page.getByLabel("Correo electrónico").fill(email);
+    await page.getByRole("button", { name: "Enviar enlace" }).click();
+    await expect(page.getByRole("status")).toContainText("Si corresponde");
+    await expect.poll(() => linksFor(request, email, recoveryLink).then((links) => links.filter(Boolean).length)).toBe(1);
+    const link = (await linksFor(request, email, recoveryLink)).find(Boolean);
+    if (!link) {
+      throw new Error("No llegó el enlace de recuperación.");
+    }
+    await page.goto(link);
+    await expect(page).toHaveURL(/\/restablecer-contrasena$/u);
+    await page.getByLabel("Contraseña nueva", { exact: true }).fill(newPassword);
+    await page.getByLabel("Confirmar contraseña").fill(newPassword);
+    await page.getByRole("button", { name: "Guardar contraseña" }).click();
+    await expect(page.getByRole("heading", { name: "Contraseña actualizada" })).toBeVisible();
+    expect((await page.request.get(sessionPath)).status()).toBe(401);
+    expect((await other.request.get(sessionPath)).status()).toBe(401);
+    await other.reload();
+    await expect(other).toHaveURL(/\/iniciar-sesion$/u);
+
+    await page.goto(link);
+    await expect(page.getByRole("heading", { name: "Restablecer contraseña" })).toBeVisible();
+    await page.getByLabel("Contraseña nueva", { exact: true }).fill(newPassword);
+    await page.getByLabel("Confirmar contraseña").fill(newPassword);
+    await page.getByRole("button", { name: "Guardar contraseña" }).click();
+    await expect(page.getByRole("link", { name: "Solicitar otro enlace" })).toBeVisible();
+    await login(page, email);
+    await expect(page.getByRole("alert")).toContainText("incorrectos");
+    await login(page, email, newPassword);
+    await expect(page.getByRole("heading", { name: "Tu tablero" })).toBeVisible();
+  } finally {
+    await otherContext.close();
+  }
+});
+
+test("recupera la sesión al reabrir el mismo perfil y vuelve al acceso al recibir 401", async ({
+  baseURL, channel, page, playwright, request,
+}) => {
+  test.skip(!mailpitUrl, "Define MOVIO_MAILPIT_URL para incluir el flujo de cuenta.");
+  const email = await verifiedAccount(page, request);
+  const profile = await mkdtemp(join(tmpdir(), "movio-playwright-"));
+  try {
+    const initial = await playwright.chromium.launchPersistentContext(profile, { baseURL, channel });
+    try {
+      const tab = await initial.newPage();
+      await login(tab, email);
+      await expect(tab.getByRole("heading", { name: "Tu tablero" })).toBeVisible();
+    } finally {
+      await initial.close();
+    }
+    const reopened = await playwright.chromium.launchPersistentContext(profile, { baseURL, channel });
+    try {
+      const tab = await reopened.newPage();
+      await tab.goto("/tablero");
+      await expect(tab.getByRole("heading", { name: "Tu tablero" })).toBeVisible();
+      expect((await tab.request.get(sessionPath)).status()).toBe(204);
+      await tab.route(`**${sessionPath}/activity`, (route) =>
+        route.fulfill({
+          status: 401,
+          json: { code: "session_required", message: "Inicia sesión para continuar." },
+        })
+      );
+      await tab.reload();
+      await expect(tab).toHaveURL(/\/iniciar-sesion$/u);
+    } finally {
+      await reopened.close();
+    }
+  } finally {
+    await rm(profile, { recursive: true, force: true });
+  }
 });

@@ -10,7 +10,15 @@ from app.features.auth.service import AuthService
 from app.features.health import router as health_router
 from app.settings import Settings
 
-WEB_PATHS = ("/", "/registro", "/iniciar-sesion", "/verificar-correo", "/tablero")
+WEB_PATHS = (
+    "/",
+    "/registro",
+    "/iniciar-sesion",
+    "/verificar-correo",
+    "/recuperar-contrasena",
+    "/restablecer-contrasena",
+    "/tablero",
+)
 
 
 def create_app(

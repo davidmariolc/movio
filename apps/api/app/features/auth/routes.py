@@ -15,6 +15,7 @@ from app.features.auth.service import SESSION_LIFETIME, AuthError, AuthService
 AUTH_PREFIX = "/api/v1/auth"
 COOKIE_NAME = "movio_session"
 VERIFICATION_MESSAGE = "Si corresponde, recibirás un enlace de verificación por correo."
+RECOVERY_MESSAGE = "Si corresponde, recibirás un enlace para restablecer tu contraseña."
 AUTH_UNAVAILABLE = "El servicio de acceso no está disponible."
 LOGGER = logging.getLogger(__name__)
 FIELD_ERRORS = {
@@ -34,7 +35,7 @@ class LoginInput(EmailInput):
     ]
 
 
-class RegistrationInput(EmailInput):
+class NewPasswordInput(BaseModel):
     password: Annotated[
         str, Field(min_length=15, max_length=128, json_schema_extra={"writeOnly": True})
     ]
@@ -50,8 +51,16 @@ class RegistrationInput(EmailInput):
         return confirmation
 
 
+class RegistrationInput(EmailInput, NewPasswordInput):
+    pass
+
+
 class VerificationInput(BaseModel):
-    token: Annotated[str, Field(max_length=256)]
+    token: Annotated[str, Field(max_length=256, json_schema_extra={"writeOnly": True})]
+
+
+class RecoveryInput(VerificationInput, NewPasswordInput):
+    pass
 
 
 class VerificationNotice(BaseModel):
@@ -149,6 +158,26 @@ def confirm(data: VerificationInput, service: Auth) -> None:
 
 
 @router.post(
+    "/password-recovery/request", status_code=202, responses=POST_ERRORS | RATE_LIMIT
+)
+def request_recovery(
+    data: EmailInput, request: Request, service: Auth
+) -> VerificationNotice:
+    service.request_recovery(data.email, client_ip(request))
+    return VerificationNotice(message=RECOVERY_MESSAGE)
+
+
+@router.post(
+    "/password-recovery/confirm",
+    status_code=204,
+    responses=POST_ERRORS
+    | {400: {"model": ErrorNotice, "description": "Enlace inválido."}},
+)
+def reset_password(data: RecoveryInput, service: Auth) -> None:
+    service.reset_password(data.token, data.password)
+
+
+@router.post(
     "/login",
     status_code=204,
     responses=POST_ERRORS
@@ -175,12 +204,54 @@ def login(
 
 @router.get(
     "/session",
+    description="Comprueba la sesión sin registrar actividad.",
     status_code=204,
     dependencies=[Depends(require_verified_user)],
     responses={401: {"model": ErrorNotice, "description": "Sesión inválida."}},
 )
 def session() -> None:
     pass
+
+
+@router.post(
+    "/session/activity",
+    status_code=204,
+    description="Autoriza y registra una acción privada del usuario.",
+    responses={
+        401: {"model": ErrorNotice, "description": "Sesión inválida."},
+        403: POST_ERRORS[403],
+    },
+)
+def session_activity(
+    service: Auth, token: Annotated[str | None, Cookie(alias=COOKIE_NAME)] = None
+) -> None:
+    service.require_verified_session(token, record_activity=True)
+
+
+@router.post(
+    "/logout",
+    status_code=204,
+    responses={
+        204: {"description": "Sesión cerrada y cookie expirada."},
+        403: POST_ERRORS[403],
+    },
+)
+def logout(
+    response: Response,
+    service: Auth,
+    token: Annotated[str | None, Cookie(alias=COOKIE_NAME)] = None,
+) -> None:
+    service.logout(token)
+    response.delete_cookie(
+        COOKIE_NAME,
+        path="/",
+        secure=bool(
+            service.settings.app_origin
+            and service.settings.app_origin.startswith("https://")
+        ),
+        httponly=True,
+        samesite="lax",
+    )
 
 
 def is_auth_request(request: Request) -> bool:
@@ -234,7 +305,7 @@ def install_auth_routes(application: FastAPI) -> None:
             if field == "password":
                 fields[field] = (
                     "Usa entre 15 y 128 caracteres."
-                    if request.url.path.endswith("/register")
+                    if not request.url.path.endswith("/login")
                     else "Introduce tu contraseña."
                 )
             elif field in FIELD_ERRORS:

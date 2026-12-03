@@ -6,7 +6,7 @@ Cada cuenta verificada tendrá un tablero con tres columnas: **Pendiente**, **En
 
 ## Estado del proyecto
 
-La aplicación incluye registro, verificación y reenvío de correo, inicio de sesión y una entrada privada al tablero. La recuperación de contraseña, el cierre de sesión y la gestión de tareas se desarrollarán en otros incrementos del plan.
+La aplicación incluye registro, verificación y reenvío de correo, inicio y cierre de sesión, recuperación de contraseña y una entrada privada al tablero. La gestión de tareas corresponde al siguiente incremento del plan.
 
 ## Stack previsto
 
@@ -47,6 +47,8 @@ docker compose --profile mail up -d --wait db mailpit
 ```
 
 Reinicia la API para cargar las variables. Abre `http://localhost:5173/registro` y usa una dirección sintética como `cuenta@example.com`. Abre la bandeja en `http://127.0.0.1:8025`, sigue el enlace recibido y pulsa **Verificar correo**. Después puedes iniciar sesión y abrir `/tablero`. Conserva la clave de cifrado mientras haya correos pendientes en la cola.
+
+Para probar la recuperación, selecciona **Olvidé mi contraseña** en el inicio de sesión e introduce el correo de la cuenta de prueba. Abre el enlace recibido en Mailpit antes de que pasen 30 minutos, guarda una contraseña nueva y vuelve a iniciar sesión. Las sesiones anteriores pierden el acceso tras el cambio.
 
 Para habilitar el transporte de producción, configura `APP_ORIGIN` con el origen HTTPS exacto y sin barra final, `MAIL_TRANSPORT=resend`, `MAIL_FROM` con una dirección de un dominio verificado, y los secretos `RESEND_API_KEY` y `EMAIL_QUEUE_KEY` en el servicio. Desactiva el seguimiento de clics en Resend y aplica las migraciones antes de habilitar el registro.
 

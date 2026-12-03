@@ -12,14 +12,14 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
-from app.features.auth.mail import ResendTransport, SmtpTransport, VerificationMailer
+from app.features.auth.mail import AccountMailer, ResendTransport, SmtpTransport
 from app.features.auth.service import AuthService
 from app.settings import Settings
 
 LOGGER = logging.getLogger(__name__)
 
 
-async def process_mail(mailer: VerificationMailer, stop: asyncio.Event) -> None:
+async def process_mail(mailer: AccountMailer, stop: asyncio.Event) -> None:
     next_cleanup = 0.0
     while not stop.is_set():
         try:
@@ -30,7 +30,7 @@ async def process_mail(mailer: VerificationMailer, stop: asyncio.Event) -> None:
             if await asyncio.to_thread(mailer.process_one):
                 continue
         except SQLAlchemyError:
-            LOGGER.warning("No se pudo consultar o actualizar la cola de verificación.")
+            LOGGER.warning("No se pudo consultar o actualizar la cola de correo.")
         try:
             await asyncio.wait_for(stop.wait(), timeout=1)
         except TimeoutError:
@@ -93,7 +93,7 @@ async def account_runtime(application: FastAPI) -> AsyncIterator[None]:
     application.state.auth = auth
     stop = asyncio.Event()
     worker = asyncio.create_task(
-        process_mail(VerificationMailer(auth, transport, origin), stop)
+        process_mail(AccountMailer(auth, transport, origin), stop)
     )
     try:
         yield

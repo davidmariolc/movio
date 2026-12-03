@@ -1,16 +1,28 @@
-import { useQuery } from "@tanstack/react-query";
-import { Navigate } from "react-router";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Navigate, useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
 
 import { AuthRequestError, authRequest, requestErrorMessage } from "./auth-api";
 import { AuthErrorMessage, AuthLayout } from "./auth-layout";
 
+const sessionQueryKey = ["auth", "session"];
+
 export const PrivateEntry = () => {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const logout = useMutation({
+    mutationFn: () => authRequest("logout", {}),
+    networkMode: "always",
+    onSuccess: () => {
+      void navigate("/iniciar-sesion", { replace: true });
+      queryClient.removeQueries({ queryKey: sessionQueryKey });
+    },
+  });
   const session = useQuery({
     gcTime: 0,
-    queryFn: ({ signal }) => authRequest("session", undefined, signal),
-    queryKey: ["auth", "session"],
+    queryFn: ({ signal }) => authRequest("session/activity", {}, signal),
+    queryKey: sessionQueryKey,
     refetchOnMount: "always",
     refetchOnReconnect: false,
     refetchOnWindowFocus: false,
@@ -48,7 +60,18 @@ export const PrivateEntry = () => {
   }
   return (
     <AuthLayout title="Tu tablero">
-      <p className="text-sm text-muted-foreground">Tu sesión está activa.</p>
+      {logout.isError ? (
+        <AuthErrorMessage message={requestErrorMessage(logout.error)} />
+      ) : null}
+      <Button
+        className="w-full"
+        disabled={logout.isPending}
+        onClick={() => logout.mutate()}
+        type="button"
+        variant="outline"
+      >
+        {logout.isPending ? "Cerrando sesión…" : "Cerrar sesión"}
+      </Button>
     </AuthLayout>
   );
 };

@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     login_ip_limit: Annotated[int, Field(gt=0)] = 30
     verification_email_limit: Annotated[int, Field(gt=0)] = 3
     verification_ip_limit: Annotated[int, Field(gt=0)] = 20
+    recovery_email_limit: Annotated[int, Field(gt=0)] = 3
+    recovery_ip_limit: Annotated[int, Field(gt=0)] = 20
 
     def postgres_url(self) -> URL:
         if self.database_url is None:

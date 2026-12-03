@@ -178,3 +178,101 @@ test("redirige la navegación privada cuando la API responde 401", async () => {
   });
   expect(screen.queryByRole("heading", { name: "Tu tablero" })).toBeNull();
 });
+
+test("mantiene el tablero al fallar el cierre y sale cuando el servidor lo confirma", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockRejectedValueOnce(new TypeError("Sin conexión"))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }));
+  vi.stubGlobal("fetch", fetch);
+  renderAt("/tablero");
+  const logout = await screen.findByRole("button", { name: "Cerrar sesión" });
+  expect(fetch).toHaveBeenNthCalledWith(
+    1,
+    "/api/v1/auth/session/activity",
+    expect.objectContaining({ method: "POST" })
+  );
+  fireEvent.click(logout);
+  const connectionError = await screen.findByRole("alert");
+  expect(connectionError.textContent).toContain("No pudimos conectar");
+  expect(screen.getByRole("heading", { name: "Tu tablero" })).toBeTruthy();
+  fireEvent.click(logout);
+  await screen.findByRole("heading", { name: "Iniciar sesión" });
+  expect(fetch).toHaveBeenLastCalledWith(
+    "/api/v1/auth/logout",
+    expect.objectContaining({ method: "POST" })
+  );
+});
+
+test("solicita un enlace de recuperación y muestra un mensaje neutral", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 202 }));
+  vi.stubGlobal("fetch", fetch);
+  renderAt("/iniciar-sesion");
+  fireEvent.click(screen.getByRole("link", { name: "Olvidé mi contraseña" }));
+  change("Correo electrónico", email);
+  fireEvent.click(screen.getByRole("button", { name: "Enviar enlace" }));
+  const notice = await screen.findByRole("status");
+  expect(notice.textContent).toContain("Si corresponde");
+  expect(fetch).toHaveBeenCalledWith(
+    "/api/v1/auth/password-recovery/request",
+    expect.objectContaining({ body: JSON.stringify({ email }), method: "POST" })
+  );
+});
+
+test("quita el fragmento, conserva el formulario al reintentar y ofrece otro enlace si el anterior venció", async () => {
+  const token = "enlace-de-prueba";
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockRejectedValueOnce(new TypeError("Sin conexión"))
+    .mockResolvedValueOnce(
+      Response.json(
+        {
+          code: "invalid_recovery_link",
+          message: "Este enlace no es válido o ya no está disponible.",
+        },
+        { status: 400 }
+      )
+    );
+  vi.stubGlobal("fetch", fetch);
+  window.history.replaceState(
+    null,
+    "",
+    `/restablecer-contrasena#token=${token}`
+  );
+  render(
+    <BrowserRouter>
+      <AppRoutes />
+    </BrowserRouter>
+  );
+  expect(window.location.hash).toBe("");
+  const save = screen.getByRole("button", { name: "Guardar contraseña" });
+  change("Contraseña nueva", password);
+  change("Confirmar contraseña", `${password} `);
+  fireEvent.click(save);
+  await screen.findByText("Las contraseñas deben coincidir.");
+  const confirmation = screen.getByLabelText("Confirmar contraseña");
+  expect(document.activeElement).toBe(confirmation);
+  expect(fetch).not.toHaveBeenCalled();
+
+  change("Confirmar contraseña", password);
+  fireEvent.click(save);
+  await screen.findByText(/No pudimos conectar/u);
+  expect(confirmation).toHaveProperty("value", password);
+  fireEvent.click(save);
+  await screen.findByRole("link", { name: "Solicitar otro enlace" });
+  expect(fetch).toHaveBeenLastCalledWith(
+    "/api/v1/auth/password-recovery/confirm",
+    expect.objectContaining({
+      body: JSON.stringify({
+        password,
+        password_confirmation: password,
+        token,
+      }),
+      method: "POST",
+    })
+  );
+  expect(screen.getByRole("link", { name: "Iniciar sesión" })).toBeTruthy();
+});

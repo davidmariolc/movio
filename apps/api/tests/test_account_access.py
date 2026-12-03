@@ -1,12 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from secrets import token_urlsafe
+from threading import Event
 from uuid import UUID
 
 import pytest
 from conftest import AuthClock
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select, update
+from sqlalchemy import event, func, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.features.auth.models import (
@@ -17,6 +19,7 @@ from app.features.auth.models import (
     VerificationToken,
 )
 from app.features.auth.service import (
+    RECOVERY_PURPOSE,
     SESSION_IDLE_TIMEOUT,
     SESSION_LIFETIME,
     AuthError,
@@ -68,6 +71,21 @@ def test_auth_openapi_documents_validation_and_retry() -> None:
         "$ref": "#/components/schemas/ValidationNotice"
     }
     assert errors["429"]["headers"]["Retry-After"]["schema"]["type"] == "integer"
+    paths = schema["paths"]
+    assert "sin registrar actividad" in paths[f"{AUTH}/session"]["get"]["description"]
+    assert {"204", "401", "403"} <= paths[f"{AUTH}/session/activity"]["post"][
+        "responses"
+    ].keys()
+    assert {"204", "403"} <= paths[f"{AUTH}/logout"]["post"]["responses"].keys()
+    recovery = paths[f"{AUTH}/password-recovery/request"]["post"]["responses"]
+    assert {"202", "422", "429"} <= recovery.keys()
+    assert recovery["429"]["headers"]["Retry-After"]["schema"]["type"] == "integer"
+    assert {"204", "400", "422"} <= paths[f"{AUTH}/password-recovery/confirm"]["post"][
+        "responses"
+    ].keys()
+    assert schema["components"]["schemas"]["RecoveryInput"]["properties"]["token"][
+        "writeOnly"
+    ]
     assert schema["components"]["schemas"]["RegistrationInput"]["properties"][
         "password"
     ]["writeOnly"]
@@ -361,9 +379,12 @@ def test_session_checks_absolute_idle_revoked_and_pending(
     assert client.get(f"{AUTH}/session").status_code == 401
     client.cookies.set("movio_session", token)
     now = auth_clock.now
-    auth_clock.now += SESSION_IDLE_TIMEOUT - timedelta(seconds=1)
+    auth_clock.now += SESSION_IDLE_TIMEOUT - timedelta(microseconds=1)
     assert client.get(f"{AUTH}/session").status_code == 204
     with auth_service.db.begin() as session:
+        assert session.get_one(LoginSession, digest(token)).last_activity_at == now
+    assert client.post(f"{AUTH}/session/activity").status_code == 204
+    with auth_service.db() as session:
         assert (
             session.get_one(LoginSession, digest(token)).last_activity_at
             == auth_clock.now
@@ -371,10 +392,13 @@ def test_session_checks_absolute_idle_revoked_and_pending(
     auth_clock.now += SESSION_IDLE_TIMEOUT
     assert client.get(f"{AUTH}/session").status_code == 401
 
-    auth_clock.now = now + SESSION_LIFETIME
+    auth_clock.now = now + SESSION_LIFETIME - timedelta(microseconds=1)
     with auth_service.db.begin() as session:
         session.get_one(LoginSession, digest(token)).last_activity_at = auth_clock.now
+    assert client.post(f"{AUTH}/session/activity").status_code == 204
+    auth_clock.now += timedelta(microseconds=1)
     assert client.get(f"{AUTH}/session").status_code == 401
+    assert client.post(f"{AUTH}/session/activity").status_code == 401
 
     auth_clock.now = now
     with auth_service.db.begin() as session:
@@ -390,3 +414,237 @@ def test_session_checks_absolute_idle_revoked_and_pending(
     with pytest.raises(AuthError) as pending:
         auth_service.require_verified_session(token)
     assert pending.value.status == 401
+
+
+RECOVERY = f"{AUTH}/password-recovery"
+NEW_PASSWORD = "Contraseña nueva para pruebas"
+TEST_EMAIL = "persona@example.com"
+TEST_IP = "127.0.0.1"
+
+
+def create_verified_account(auth: AuthService, email: str = TEST_EMAIL) -> None:
+    auth.register(email, PASSWORD, TEST_IP)
+    with auth.db() as session:
+        payload = session.scalars(
+            select(MailJob.payload)
+            .join(VerificationToken, VerificationToken.digest == MailJob.token_digest)
+            .join(Account, Account.id == VerificationToken.user_id)
+            .where(Account.email_key == email.casefold())
+        ).one()
+        assert payload is not None
+        token = auth.cipher.decrypt(payload).decode()
+    auth.confirm(token)
+
+
+def recovery_token(auth: AuthService) -> str:
+    with auth.db() as session:
+        payload = session.scalars(
+            select(MailJob.payload)
+            .join(VerificationToken, VerificationToken.digest == MailJob.token_digest)
+            .where(VerificationToken.purpose == RECOVERY_PURPOSE)
+            .order_by(MailJob.next_attempt_at.desc())
+        ).first()
+        assert payload is not None
+        return auth.cipher.decrypt(payload).decode()
+
+
+def reset_payload(token: str) -> dict[str, str]:
+    return {
+        "token": token,
+        "password": NEW_PASSWORD,
+        "password_confirmation": NEW_PASSWORD,
+    }
+
+
+def test_logout_revokes_only_current_session(
+    client: TestClient, auth_service: AuthService
+) -> None:
+    create_verified_account(auth_service)
+    first = auth_service.login(TEST_EMAIL, PASSWORD, TEST_IP)
+    second = auth_service.login(TEST_EMAIL, PASSWORD, TEST_IP)
+    client.cookies.set("movio_session", first, domain="movio.example.com")
+    denied = client.post(
+        f"{AUTH}/logout", headers={"Origin": "https://ajeno.example.com"}
+    )
+    assert denied.status_code == 403
+    assert auth_service.require_verified_session(first)
+    result = client.post(f"{AUTH}/logout")
+    assert result.status_code == 204
+    assert result.headers["cache-control"] == "no-store"
+    assert all(
+        attr in result.headers["set-cookie"].lower()
+        for attr in ("max-age=0", "path=/", "secure", "httponly", "samesite=lax")
+    )
+    assert client.post(f"{AUTH}/logout").status_code == 204
+    client.cookies.set("movio_session", first, domain="movio.example.com")
+    assert client.get(f"{AUTH}/session").status_code == 401
+    assert auth_service.require_verified_session(second)
+
+
+def test_recovery_is_neutral_and_limited_independently(
+    client: TestClient, auth_service: AuthService, auth_clock: AuthClock
+) -> None:
+    auth_service.settings.recovery_email_limit = 1
+    auth_service.settings.recovery_ip_limit = 4
+    auth_service.register(TEST_EMAIL, PASSWORD, TEST_IP)
+    known = client.post(f"{RECOVERY}/request", json={"email": TEST_EMAIL})
+    unknown = client.post(
+        f"{RECOVERY}/request", json={"email": "desconocido@example.com"}
+    )
+    assert known.status_code == unknown.status_code == 202
+    assert known.json() == unknown.json()
+    for email in (TEST_EMAIL.upper(), "DESCONOCIDO@example.com", "otra@example.com"):
+        blocked = client.post(f"{RECOVERY}/request", json={"email": email})
+        assert blocked.status_code == 429
+        assert blocked.headers["retry-after"] == "3600"
+    with auth_service.db() as session:
+        assert session.scalar(select(func.count()).select_from(MailJob)) == 2
+    assert (
+        client.post(
+            f"{AUTH}/verification/resend", json={"email": TEST_EMAIL}
+        ).status_code
+        == 202
+    )
+    assert (
+        client.post(
+            f"{AUTH}/login", json={"email": TEST_EMAIL, "password": PASSWORD}
+        ).status_code
+        == 403
+    )
+    auth_clock.now += timedelta(hours=1)
+    assert (
+        client.post(f"{RECOVERY}/request", json={"email": TEST_EMAIL}).status_code
+        == 202
+    )
+
+
+@pytest.mark.parametrize(
+    "elapsed, expected",
+    [(timedelta(minutes=30, microseconds=-1), 204), (timedelta(minutes=30), 400)],
+)
+def test_recovery_expiration_and_purpose(
+    client: TestClient,
+    auth_service: AuthService,
+    auth_clock: AuthClock,
+    elapsed: timedelta,
+    expected: int,
+) -> None:
+    auth_service.register(TEST_EMAIL, PASSWORD, TEST_IP)
+    (verification,) = queued_tokens(auth_service)
+    auth_service.request_recovery(TEST_EMAIL, TEST_IP)
+    token = recovery_token(auth_service)
+    assert (
+        client.post(f"{RECOVERY}/confirm", json=reset_payload(verification)).status_code
+        == 400
+    )
+    assert (
+        client.post(f"{AUTH}/verification/confirm", json={"token": token}).status_code
+        == 400
+    )
+    invalid = client.post(
+        f"{RECOVERY}/confirm",
+        json={**reset_payload(token), "password_confirmation": PASSWORD},
+    )
+    assert invalid.status_code == 422
+    assert all(secret not in invalid.text for secret in (PASSWORD, NEW_PASSWORD, token))
+    auth_clock.now += elapsed
+    assert (
+        client.post(f"{RECOVERY}/confirm", json=reset_payload(token)).status_code
+        == expected
+    )
+    assert (
+        client.post(f"{RECOVERY}/confirm", json=reset_payload(token)).status_code == 400
+    )
+    current_password = NEW_PASSWORD if expected == 204 else PASSWORD
+    assert (
+        client.post(
+            f"{AUTH}/login", json={"email": TEST_EMAIL, "password": current_password}
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"{AUTH}/verification/confirm", json={"token": verification}
+        ).status_code
+        == 204
+    )
+
+
+def test_recovery_rolls_back_after_a_flushed_write(
+    client: TestClient,
+    auth_service: AuthService,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    create_verified_account(auth_service)
+    first = auth_service.login(TEST_EMAIL, PASSWORD, TEST_IP)
+    auth_service.request_recovery(TEST_EMAIL, TEST_IP)
+    token = recovery_token(auth_service)
+
+    def fail_commit(session: Session) -> None:
+        session.flush()
+        raise SQLAlchemyError("Fallo de persistencia sintético")
+
+    event.listen(auth_service.db, "before_commit", fail_commit)
+    try:
+        failed = client.post(f"{RECOVERY}/confirm", json=reset_payload(token))
+        assert failed.status_code == 503
+    finally:
+        event.remove(auth_service.db, "before_commit", fail_commit)
+    assert all(
+        secret not in caplog.text + failed.text
+        for secret in (token, first, NEW_PASSWORD)
+    )
+    assert auth_service.require_verified_session(first)
+    assert auth_service.login(TEST_EMAIL, PASSWORD, TEST_IP)
+    assert (
+        client.post(f"{RECOVERY}/confirm", json=reset_payload(token)).status_code == 204
+    )
+    with pytest.raises(AuthError, match="Inicia sesión"):
+        auth_service.require_verified_session(first)
+
+
+def test_recovery_serializes_confirmation_and_login(
+    client: TestClient, auth_service: AuthService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    create_verified_account(auth_service)
+    first = auth_service.login(TEST_EMAIL, PASSWORD, TEST_IP)
+    second = auth_service.login(TEST_EMAIL, PASSWORD, TEST_IP)
+    other_email = "otra@example.com"
+    create_verified_account(auth_service, other_email)
+    other = auth_service.login(other_email, PASSWORD, TEST_IP)
+    auth_service.request_recovery(TEST_EMAIL, TEST_IP)
+    token = recovery_token(auth_service)
+    verified_old_hash = Event()
+    reset_done = Event()
+    verify = auth_service.passwords.verify
+
+    def gated_verify(password: str, stored: str) -> bool:
+        matches = verify(password, stored)
+        if password == PASSWORD and matches:
+            verified_old_hash.set()
+            assert reset_done.wait(timeout=10)
+        return matches
+
+    monkeypatch.setattr(auth_service.passwords, "verify", gated_verify)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        login = pool.submit(auth_service.login, TEST_EMAIL, PASSWORD, TEST_IP)
+        try:
+            assert verified_old_hash.wait(timeout=10)
+            requests = [
+                pool.submit(
+                    client.post, f"{RECOVERY}/confirm", json=reset_payload(token)
+                )
+                for _ in range(2)
+            ]
+            assert sorted(
+                request.result(timeout=10).status_code for request in requests
+            ) == [204, 400]
+        finally:
+            reset_done.set()
+        with pytest.raises(AuthError, match="incorrectos"):
+            login.result(timeout=10)
+    for previous in (first, second):
+        with pytest.raises(AuthError, match="Inicia sesión"):
+            auth_service.require_verified_session(previous)
+    assert auth_service.require_verified_session(other)
+    assert auth_service.login(TEST_EMAIL, NEW_PASSWORD, TEST_IP)

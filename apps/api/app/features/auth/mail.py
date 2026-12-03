@@ -11,17 +11,30 @@ from cryptography.fernet import InvalidToken
 from sqlalchemy import delete, or_, select
 
 from app.features.auth.models import Account, MailJob, Quota, VerificationToken
-from app.features.auth.service import AuthService
+from app.features.auth.service import RECOVERY_PURPOSE, VERIFY_PURPOSE, AuthService
 
 LOGGER = logging.getLogger(__name__)
-SUBJECT = "Verifica tu correo de Movio"
+EMAIL_CONTENT = {
+    VERIFY_PURPOSE: (
+        "Verifica tu correo de Movio",
+        "/verificar-correo",
+        "Confirma tu dirección de correo para usar Movio.",
+        "24 horas",
+    ),
+    RECOVERY_PURPOSE: (
+        "Restablece tu contraseña de Movio",
+        "/restablecer-contrasena",
+        "Abre este enlace para elegir una contraseña nueva.",
+        "30 minutos",
+    ),
+}
 NETWORK_TIMEOUT = 10
 LEASE = timedelta(minutes=2)
 
 
 class DeliveryError(Exception):
     def __init__(self, *, retryable: bool) -> None:
-        super().__init__("Falló el envío del correo de verificación.")
+        super().__init__("Falló el envío del correo.")
         self.retryable = retryable
 
 
@@ -31,11 +44,15 @@ class Delivery:
     lease_id: UUID
     recipient: str
     token: str
+    purpose: str
 
 
-class VerificationMailer:
+class AccountMailer:
     def __init__(
-        self, auth: AuthService, deliver: Callable[[UUID, str, str], None], origin: str
+        self,
+        auth: AuthService,
+        deliver: Callable[[UUID, str, str, str], None],
+        origin: str,
     ) -> None:
         self.auth = auth
         self.deliver = deliver
@@ -69,12 +86,16 @@ class VerificationMailer:
             ).first()
             if row is None:
                 return False, None
-            job, verification, account = row
+            job, email_token, account = row
             if (
                 job.payload is None
-                or verification.expires_at <= now
-                or verification.consumed_at is not None
-                or account.verified_at is not None
+                or email_token.expires_at <= now
+                or email_token.consumed_at is not None
+                or email_token.purpose not in EMAIL_CONTENT
+                or (
+                    email_token.purpose == VERIFY_PURPOSE
+                    and account.verified_at is not None
+                )
             ):
                 self._finish(job, "discarded")
                 return True, None
@@ -88,23 +109,26 @@ class VerificationMailer:
             job.lease_id = lease_id
             job.lease_until = now + LEASE
             job.attempts += 1
-            return True, Delivery(job.id, lease_id, account.email, token)
+            return True, Delivery(
+                job.id, lease_id, account.email, token, email_token.purpose
+            )
 
     def process_one(self) -> bool:
         found, delivery = self._reserve()
         if delivery is None:
             return found
 
-        link = f"{self.origin}/verificar-correo#token={delivery.token}"
+        subject, path, instructions, lifetime = EMAIL_CONTENT[delivery.purpose]
+        link = f"{self.origin}{path}#token={delivery.token}"
         body = (
-            "Confirma tu dirección de correo para usar Movio.\n\n"
+            f"{instructions}\n\n"
             f"{link}\n\n"
-            "El enlace dura 24 horas y solo se puede usar una vez. "
+            f"El enlace dura {lifetime} y solo se puede usar una vez. "
             "Si no solicitaste este correo, ignóralo."
         )
         status = "sent"
         try:
-            self.deliver(delivery.id, delivery.recipient, body)
+            self.deliver(delivery.id, delivery.recipient, subject, body)
         except DeliveryError as error:
             status = "pending" if error.retryable else "failed"
 
@@ -117,11 +141,11 @@ class VerificationMailer:
             if job is None:
                 return True
             if status == "pending":
-                verification = session.get_one(VerificationToken, job.token_digest)
+                email_token = session.get_one(VerificationToken, job.token_digest)
                 retry_at = self.auth.clock() + timedelta(
                     seconds=15 * 2 ** min(job.attempts - 1, 6)
                 )
-                job.next_attempt_at = min(verification.expires_at, retry_at)
+                job.next_attempt_at = min(email_token.expires_at, retry_at)
             self._finish(job, status)
         LOGGER.info("Trabajo de correo %s: %s.", delivery.id, status)
         return True
@@ -137,11 +161,11 @@ class SmtpTransport:
         self.port = port
         self.sender = sender
 
-    def __call__(self, job_id: UUID, recipient: str, body: str) -> None:
+    def __call__(self, job_id: UUID, recipient: str, subject: str, body: str) -> None:
         message = EmailMessage()
         message["From"] = self.sender
         message["To"] = recipient
-        message["Subject"] = SUBJECT
+        message["Subject"] = subject
         message["Message-ID"] = f"<{job_id}@mail.movio>"
         message.set_content(body)
         try:
@@ -165,7 +189,7 @@ class ResendTransport:
         self.api_key = api_key
         self.sender = sender
 
-    def __call__(self, job_id: UUID, recipient: str, body: str) -> None:
+    def __call__(self, job_id: UUID, recipient: str, subject: str, body: str) -> None:
         try:
             response = self.client.post(
                 "https://api.resend.com/emails",
@@ -176,7 +200,7 @@ class ResendTransport:
                 json={
                     "from": self.sender,
                     "to": [recipient],
-                    "subject": SUBJECT,
+                    "subject": subject,
                     "text": body,
                 },
                 timeout=NETWORK_TIMEOUT,
