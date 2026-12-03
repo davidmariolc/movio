@@ -84,12 +84,40 @@ jobs:
       - run: pnpm --filter @movio/e2e install --frozen-lockfile
       - run: pnpm -C tests/e2e exec playwright install --with-deps chromium
       - run: docker build --tag movio:ci .
-      - run: docker run --detach --name movio-ci --env PORT=8080 --publish 127.0.0.1:18000:8080 movio:ci
-      - run: curl --fail --silent --show-error --max-time 5 --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:18000/api/v1/health
-      - run: pnpm -C tests/e2e run test
-        env:
-          MOVIO_BASE_URL: http://127.0.0.1:18000
-      - if: failure()
-        run: docker logs movio-ci || true
-      - if: always()
-        run: docker rm -f movio-ci || true
+      - name: Probar la imagen con PostgreSQL y Mailpit
+        shell: bash
+        run: |
+          export COMPOSE_PROJECT_NAME="movio-e2e-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          POSTGRES_USER="ci_${GITHUB_RUN_ID}"
+          POSTGRES_DB="$POSTGRES_USER"
+          POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          EMAIL_QUEUE_KEY="$(openssl rand -base64 32 | tr '+/' '-_')"
+          export POSTGRES_USER POSTGRES_DB POSTGRES_PASSWORD EMAIL_QUEUE_KEY
+          printf '::add-mask::%s\n' "$POSTGRES_PASSWORD" "$EMAIL_QUEUE_KEY"
+          export DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}"
+          export MOVIO_BASE_URL=http://127.0.0.1:18000
+          export MOVIO_MAILPIT_URL=http://127.0.0.1:8025
+          export APP_ORIGIN="$MOVIO_BASE_URL"
+          network="${COMPOSE_PROJECT_NAME}_default"
+          container="${COMPOSE_PROJECT_NAME}-api"
+
+          cleanup() {
+            local status=$?
+            if [ "$status" -ne 0 ]; then
+              docker logs "$container" || true
+            fi
+            docker rm -f "$container" >/dev/null 2>&1 || true
+            docker compose --profile mail down --volumes
+            return "$status"
+          }
+          trap cleanup EXIT
+
+          docker compose --profile mail up -d --wait db mailpit
+          docker run --rm --network "$network" --env DATABASE_URL movio:ci .venv/bin/alembic upgrade head
+          docker run --detach --name "$container" --network "$network" \
+            --env DATABASE_URL --env EMAIL_QUEUE_KEY --env APP_ORIGIN --env PORT=8080 \
+            --env MAIL_TRANSPORT=mailpit --env MAIL_FROM=movio@example.com --env MAILPIT_HOST=mailpit \
+            --publish 127.0.0.1:18000:8080 movio:ci
+          curl --fail --silent --show-error --max-time 5 --retry 15 --retry-delay 1 --retry-all-errors "$MOVIO_BASE_URL/api/v1/health"
+          curl --fail --silent --show-error --max-time 5 --retry 15 --retry-delay 1 --retry-all-errors "$MOVIO_MAILPIT_URL/api/v1/info" >/dev/null
+          pnpm -C tests/e2e run test

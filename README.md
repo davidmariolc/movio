@@ -6,7 +6,7 @@ Cada cuenta verificada tendrá un tablero con tres columnas: **Pendiente**, **En
 
 ## Estado del proyecto
 
-La base técnica incluye la API, la página inicial, PostgreSQL local, las comprobaciones de código y una imagen Docker. Los flujos de cuenta y tablero se desarrollarán en los siguientes incrementos del plan.
+La aplicación incluye registro, verificación y reenvío de correo, inicio de sesión y una entrada privada al tablero. La recuperación de contraseña, el cierre de sesión y la gestión de tareas se desarrollarán en otros incrementos del plan.
 
 ## Stack previsto
 
@@ -35,9 +35,24 @@ pnpm -C apps/web run dev
 
 La web estará en `http://localhost:5173`. Su proxy redirige `/api` a FastAPI. `GET /api/v1/health` confirma que la API responde por HTTP. Para comprobar PostgreSQL, ejecuta las migraciones o la prueba de integración.
 
+### Probar el registro con Mailpit
+
+Desde la raíz, copia a tu `.env` el bloque de registro de `.env.example` si ya tenías un archivo local. Genera una clave una sola vez después de sincronizar las dependencias de la API. El comando escribe la variable en el archivo local.
+
+```sh
+if ! grep -q '^EMAIL_QUEUE_KEY=' .env; then
+  (cd apps/api && uv run --locked python -c 'from cryptography.fernet import Fernet; print("\nEMAIL_QUEUE_KEY=" + Fernet.generate_key().decode())') >> .env
+fi
+docker compose --profile mail up -d --wait db mailpit
+```
+
+Reinicia la API para cargar las variables. Abre `http://localhost:5173/registro` y usa una dirección sintética como `cuenta@example.com`. Abre la bandeja en `http://127.0.0.1:8025`, sigue el enlace recibido y pulsa **Verificar correo**. Después puedes iniciar sesión y abrir `/tablero`. Conserva la clave de cifrado mientras haya correos pendientes en la cola.
+
+Para habilitar el transporte de producción, configura `APP_ORIGIN` con el origen HTTPS exacto y sin barra final, `MAIL_TRANSPORT=resend`, `MAIL_FROM` con una dirección de un dominio verificado, y los secretos `RESEND_API_KEY` y `EMAIL_QUEUE_KEY` en el servicio. Desactiva el seguimiento de clics en Resend y aplica las migraciones antes de habilitar el registro.
+
 ## Verificaciones
 
-Desde `apps/api`, ejecuta las comprobaciones de Python. `TEST_DATABASE_URL` habilita la prueba de migración, que crea y elimina un esquema aislado en la base de pruebas.
+Desde `apps/api`, ejecuta las comprobaciones de Python. `TEST_DATABASE_URL` habilita las pruebas de migración y acceso, que crean y eliminan esquemas aislados en la base de pruebas.
 
 ```sh
 uv run --locked ruff check .
@@ -63,6 +78,8 @@ Con el contenedor activo, ejecuta la comprobación desde otra terminal.
 pnpm -C tests/e2e exec playwright install chromium
 MOVIO_BASE_URL=http://127.0.0.1:18000 pnpm -C tests/e2e run test
 ```
+
+Para incluir el recorrido de cuenta en Playwright, ejecuta la imagen con las variables de registro y con acceso a PostgreSQL y Mailpit, aplica la migración y define `MOVIO_MAILPIT_URL` con la URL de la bandeja. CI configura los dos servicios con datos efímeros y ejecuta ese recorrido con Chromium.
 
 ## Documentación
 

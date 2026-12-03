@@ -6,6 +6,7 @@
     "jsx": "react-jsx",
     "module": "ESNext",
     "moduleResolution": "bundler",
+    "paths": { "@/*": ["./src/*"] },
     "types": ["vite/client"],
     "verbatimModuleSyntax": true,
     "strict": true,

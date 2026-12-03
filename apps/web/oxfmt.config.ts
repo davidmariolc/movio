@@ -3,4 +3,6 @@ import ultracite from "ultracite/oxfmt";
 
 export default defineConfig({
   ...ultracite,
+  ignorePatterns: [".agents/**"],
+  sortTailwindcss: { stylesheet: "./src/styles.css" },
 });

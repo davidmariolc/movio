@@ -1,6 +1,7 @@
 from pathlib import Path
+from typing import Annotated, Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
@@ -13,6 +14,17 @@ class Settings(BaseSettings):
 
     database_url: SecretStr | None = None
     web_dist: Path | None = None
+    app_origin: str | None = None
+    email_queue_key: SecretStr | None = None
+    mail_transport: Literal["mailpit", "resend"] | None = None
+    mail_from: str | None = None
+    mailpit_host: str = "127.0.0.1"
+    mailpit_port: int = 1025
+    resend_api_key: SecretStr | None = None
+    login_email_ip_limit: Annotated[int, Field(gt=0)] = 5
+    login_ip_limit: Annotated[int, Field(gt=0)] = 30
+    verification_email_limit: Annotated[int, Field(gt=0)] = 3
+    verification_ip_limit: Annotated[int, Field(gt=0)] = 20
 
     def postgres_url(self) -> URL:
         if self.database_url is None:
