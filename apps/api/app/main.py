@@ -8,6 +8,7 @@ from app.features.auth.routes import install_auth_routes
 from app.features.auth.runtime import account_runtime
 from app.features.auth.service import AuthService
 from app.features.health import router as health_router
+from app.features.tasks.routes import router as tasks_router
 from app.settings import Settings
 
 WEB_PATHS = (
@@ -32,6 +33,7 @@ def create_app(
     application.state.auth = auth
     application.include_router(health_router, prefix="/api/v1")
     install_auth_routes(application)
+    application.include_router(tasks_router)
 
     if web_dist is not None:
         index_file = web_dist / "index.html"

@@ -1,0 +1,90 @@
+import * as z from "zod";
+
+import { authRequest, readRequestError } from "../auth/auth-api";
+
+const taskStatus = z.enum(["pending", "in_progress", "completed"]);
+const taskCard = z.object({
+  id: z.uuid(),
+  title: z.string(),
+});
+const taskDetail = taskCard.extend({
+  description: z.string().nullable(),
+  status: taskStatus,
+});
+const board = z.object({
+  columns: z.array(z.object({ status: taskStatus, tasks: z.array(taskCard) })),
+});
+const created = z.object({ board, id: z.uuid() });
+
+export type TaskStatus = z.infer<typeof taskStatus>;
+export type TaskCard = z.infer<typeof taskCard>;
+export type TaskDetail = z.infer<typeof taskDetail>;
+export type Board = z.infer<typeof board>;
+
+export interface TaskInput {
+  description: string | null;
+  title: string;
+}
+
+export type BoardChange =
+  | { data: TaskInput; key: string; type: "create" }
+  | { data: TaskInput; taskId: string; type: "edit" }
+  | { taskId: string; type: "delete" };
+
+const request = async <Output>(
+  path: string,
+  schema: z.ZodType<Output>,
+  signal: AbortSignal,
+  options?: RequestInit
+) => {
+  const response = await fetch(`/api/v1${path}`, {
+    ...options,
+    cache: "no-store",
+    credentials: "same-origin",
+    signal,
+  });
+  if (!response.ok) {
+    throw await readRequestError(response);
+  }
+  return schema.parse(await response.json());
+};
+
+export const getBoard = (signal: AbortSignal) =>
+  request("/board", board, signal);
+
+export const getTaskDetail = async (taskId: string, signal: AbortSignal) => {
+  await authRequest("session/activity", {}, signal);
+  return request(`/tasks/${taskId}`, taskDetail, signal);
+};
+
+export const writeBoard = async (change: BoardChange, signal: AbortSignal) => {
+  if (change.type === "create") {
+    const result = await request("/tasks", created, signal, {
+      body: JSON.stringify(change.data),
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": change.key,
+      },
+      method: "POST",
+    });
+    return result.board;
+  }
+  const path = `/tasks/${change.taskId}`;
+  if (change.type === "delete") {
+    return request(path, board, signal, { method: "DELETE" });
+  }
+  return request(path, board, signal, {
+    body: JSON.stringify(change.data),
+    headers: { "Content-Type": "application/json" },
+    method: "PUT",
+  });
+};
+
+export const boardQueryKey = ["board"] as const;
+
+export const boardReadOptions = {
+  gcTime: 0,
+  refetchOnReconnect: false,
+  refetchOnWindowFocus: false,
+  retry: false,
+} as const;

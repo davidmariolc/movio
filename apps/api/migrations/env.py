@@ -1,7 +1,7 @@
 from alembic import context
 from sqlalchemy import create_engine, pool
 
-from app.features.auth.models import Base
+from app.features.tasks.models import Base
 from app.settings import Settings
 
 metadata = Base.metadata

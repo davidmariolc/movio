@@ -147,7 +147,8 @@ test("espera la sesión del servidor, permite reintentar y muestra la entrada so
   const fetch = vi
     .fn<typeof globalThis.fetch>()
     .mockRejectedValueOnce(new TypeError("Sin conexión"))
-    .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockImplementation(() => Promise.resolve(Response.json({ columns: [] })));
   vi.stubGlobal("fetch", fetch);
   renderAt("/tablero");
   expect(screen.queryByRole("heading", { name: "Tu tablero" })).toBeNull();
@@ -183,8 +184,12 @@ test("mantiene el tablero al fallar el cierre y sale cuando el servidor lo confi
   const fetch = vi
     .fn<typeof globalThis.fetch>()
     .mockResolvedValueOnce(new Response(null, { status: 204 }))
-    .mockRejectedValueOnce(new TypeError("Sin conexión"))
-    .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    .mockImplementation((path) => {
+      if (path === "/api/v1/board") {
+        return Promise.resolve(Response.json({ columns: [] }));
+      }
+      return Promise.reject(new TypeError("Sin conexión"));
+    });
   vi.stubGlobal("fetch", fetch);
   renderAt("/tablero");
   const logout = await screen.findByRole("button", { name: "Cerrar sesión" });
@@ -197,6 +202,7 @@ test("mantiene el tablero al fallar el cierre y sale cuando el servidor lo confi
   const connectionError = await screen.findByRole("alert");
   expect(connectionError.textContent).toContain("No pudimos conectar");
   expect(screen.getByRole("heading", { name: "Tu tablero" })).toBeTruthy();
+  fetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
   fireEvent.click(logout);
   await screen.findByRole("heading", { name: "Iniciar sesión" });
   expect(fetch).toHaveBeenLastCalledWith(

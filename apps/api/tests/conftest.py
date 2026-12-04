@@ -10,8 +10,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.schema import CreateSchema, DropSchema
 
-from app.features.auth.models import Base
 from app.features.auth.service import AuthService
+from app.features.tasks.models import Base
 from app.settings import Settings
 
 

@@ -22,6 +22,28 @@ export class AuthRequestError extends Error {
   }
 }
 
+export const readRequestError = async (response: Response) => {
+  const body: unknown = await response.json().catch(() => null);
+  const error = errorSchema.safeParse(body);
+  const retryAfter = Number(response.headers.get("Retry-After"));
+  if (
+    response.status === 429 &&
+    Number.isSafeInteger(retryAfter) &&
+    retryAfter > 0
+  ) {
+    const minutes = Math.ceil(retryAfter / 60);
+    const wait = retryAfter <= 60 ? `${retryAfter} s` : `${minutes} min`;
+    return new AuthRequestError(429, {
+      code: "rate_limited",
+      message: `Has realizado demasiados intentos. Vuelve a intentarlo en ${wait}.`,
+    });
+  }
+  return new AuthRequestError(response.status, error.data);
+};
+
+export const isUnauthorized = (error: unknown) =>
+  error instanceof AuthRequestError && error.status === 401;
+
 export const authRequest = async (
   path: string,
   data?: Record<string, string>,
@@ -41,22 +63,7 @@ export const authRequest = async (
   });
 
   if (!response.ok) {
-    const body: unknown = await response.json().catch(() => null);
-    const error = errorSchema.safeParse(body);
-    const retryAfter = Number(response.headers.get("Retry-After"));
-    if (
-      response.status === 429 &&
-      Number.isSafeInteger(retryAfter) &&
-      retryAfter > 0
-    ) {
-      const minutes = Math.ceil(retryAfter / 60);
-      const wait = retryAfter <= 60 ? `${retryAfter} s` : `${minutes} min`;
-      throw new AuthRequestError(429, {
-        code: "rate_limited",
-        message: `Has realizado demasiados intentos. Vuelve a intentarlo en ${wait}.`,
-      });
-    }
-    throw new AuthRequestError(response.status, error.data);
+    throw await readRequestError(response);
   }
   return true;
 };

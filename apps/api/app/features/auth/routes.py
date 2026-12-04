@@ -105,9 +105,9 @@ Auth = Annotated[AuthService, Depends(get_auth)]
 
 
 def require_origin(request: Request, service: Auth) -> None:
-    if request.method == "POST" and request.headers.getlist("origin") != [
-        service.settings.app_origin
-    ]:
+    if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.headers.getlist(
+        "origin"
+    ) != [service.settings.app_origin]:
         raise AuthError(
             403, "invalid_origin", "No se pudo comprobar el origen de la solicitud."
         )

@@ -65,10 +65,10 @@ test("registra, recibe dos enlaces, verifica con el primero y accede a la entrad
   await expect(emailField).toBeFocused();
   await expect(emailField).toHaveAccessibleDescription("Introduce una dirección de correo válida.");
   await emailField.fill(email);
-  await page.keyboard.press("Tab");
+  await emailField.press("Tab");
   await expect(passwordField).toBeFocused();
   await passwordField.fill(password);
-  await page.keyboard.press("Tab");
+  await passwordField.press("Tab");
   await expect(confirmation).toBeFocused();
   await confirmation.fill(password);
   await confirmation.press("Enter");
@@ -151,6 +151,86 @@ const login = async (page: Page, email: string, currentPassword = password) => {
   await page.getByLabel("Contraseña", { exact: true }).fill(currentPassword);
   await page.getByRole("button", { name: "Iniciar sesión" }).click();
 };
+
+test("gestiona tareas privadas, conserva su orden y confirma el borrado", async ({
+  page, request,
+}) => {
+  test.skip(!mailpitUrl, "Define MOVIO_MAILPIT_URL para incluir el flujo de tablero.");
+  const email = await verifiedAccount(page, request);
+  await login(page, email);
+  await expect(page).toHaveURL(/\/tablero$/u);
+  await expect(page.getByRole("heading", { level: 2 })).toHaveText([
+    "Pendiente", "En progreso", "Finalizada",
+  ]);
+  const pending = page.getByRole("region", { name: "Pendiente" });
+  for (const name of ["Pendiente", "En progreso", "Finalizada"]) {
+    await expect(page.getByRole("region", { name }).getByText("0 tareas", { exact: true })).toBeVisible();
+  }
+
+  const newTask = page.getByRole("button", { name: "Nueva tarea" });
+  await newTask.click();
+  const create = page.getByRole("dialog", { name: "Nueva tarea" });
+  const title = create.getByLabel("Título");
+  const description = create.getByLabel("Descripción (opcional)");
+  const save = create.getByRole("button", { name: "Guardar tarea" });
+  await expect(title).toBeFocused();
+  for (const invalidTitle of ["", "   ", "a".repeat(101)]) {
+    await title.fill(invalidTitle);
+    await save.click();
+    await expect(title).toHaveAccessibleDescription(/entre 1 y 100 caracteres/u);
+  }
+  const duplicateTitle = "a".repeat(100);
+  const maxDescription = "b".repeat(1000);
+  await title.fill(` ${duplicateTitle} `);
+  await description.fill(`${maxDescription}b`);
+  await save.click();
+  await expect(description).toHaveAccessibleDescription(/hasta 1.000 caracteres/u);
+  await description.fill(maxDescription);
+  await save.click();
+  await expect(create).toBeHidden();
+  await expect(pending.getByRole("button")).toHaveText([duplicateTitle]);
+  await expect(pending.getByText("1 tarea", { exact: true })).toBeVisible();
+
+  await newTask.click();
+  await title.fill(duplicateTitle);
+  await save.click();
+  await expect(create).toBeHidden();
+  await expect(pending.getByRole("button")).toHaveText([duplicateTitle, duplicateTitle]);
+  await pending.getByRole("button", { name: duplicateTitle }).first().click();
+  await expect(page.getByText(maxDescription)).toBeVisible();
+  await page.getByRole("button", { name: "Editar tarea" }).click();
+  const edit = page.getByRole("dialog", { name: "Editar tarea" });
+  const editTitle = edit.getByLabel("Título");
+  await expect(editTitle).toBeFocused();
+  await editTitle.fill("Tarea actualizada");
+  await edit.getByRole("button", { name: "Guardar tarea" }).click();
+  await expect(pending.getByRole("button")).toHaveText(["Tarea actualizada", duplicateTitle]);
+  await page.reload();
+  await expect(pending.getByRole("button")).toHaveText(["Tarea actualizada", duplicateTitle]);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.locator("body").evaluate((body) => body.scrollWidth)).toBeLessThanOrEqual(390);
+  const remaining = pending.getByRole("button", { name: duplicateTitle });
+  await remaining.focus();
+  await page.keyboard.press("Enter");
+  const remove = page.getByRole("button", { name: "Eliminar tarea" });
+  await remove.focus();
+  await page.keyboard.press("Enter");
+  const confirm = page.getByRole("alertdialog");
+  await expect(confirm.getByText(/no se puede deshacer/u)).toBeVisible();
+  await expect(confirm.getByRole("button", { name: "Cancelar" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(confirm).toBeHidden();
+  await expect(remove).toBeFocused();
+  await page.keyboard.press("Enter");
+  await confirm.getByRole("button", { name: "Confirmar eliminación" }).click();
+  await expect(page.getByText("Tarea eliminada.")).toBeVisible();
+  await expect(newTask).toBeFocused();
+  await expect(pending.getByRole("button")).toHaveText(["Tarea actualizada"]);
+  await expect(pending.getByText("1 tarea", { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(pending.getByRole("button")).toHaveText(["Tarea actualizada"]);
+});
 
 test("cierra solo la sesión actual y al recuperar revoca las dos sesiones abiertas", async ({
   baseURL, browser, page, request,
