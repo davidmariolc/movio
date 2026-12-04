@@ -2,7 +2,8 @@ import * as z from "zod";
 
 import { authRequest, readRequestError } from "../auth/auth-api";
 
-const taskStatus = z.enum(["pending", "in_progress", "completed"]);
+export const taskStatuses = ["pending", "in_progress", "completed"] as const;
+const taskStatus = z.enum(taskStatuses);
 const taskCard = z.object({
   id: z.uuid(),
   title: z.string(),
@@ -26,10 +27,20 @@ export interface TaskInput {
   title: string;
 }
 
+export interface TaskPlacement {
+  beforeTaskId: string | null;
+  status: TaskStatus;
+}
+
+export type TaskMove =
+  | ({ mode: "position"; taskId: string } & TaskPlacement)
+  | { mode: "status"; status: TaskStatus; taskId: string };
+
 export type BoardChange =
   | { data: TaskInput; key: string; type: "create" }
   | { data: TaskInput; taskId: string; type: "edit" }
-  | { taskId: string; type: "delete" };
+  | { taskId: string; type: "delete" }
+  | (TaskMove & { type: "move" });
 
 const request = async <Output>(
   path: string,
@@ -70,6 +81,18 @@ export const writeBoard = async (change: BoardChange, signal: AbortSignal) => {
     return result.board;
   }
   const path = `/tasks/${change.taskId}`;
+  if (change.type === "move") {
+    const { mode, status } = change;
+    return request(`${path}/move`, board, signal, {
+      body: JSON.stringify({
+        mode,
+        status,
+        ...(mode === "position" ? { before_task_id: change.beforeTaskId } : {}),
+      }),
+      headers: { "Content-Type": "application/json" },
+      method: "PATCH",
+    });
+  }
   if (change.type === "delete") {
     return request(path, board, signal, { method: "DELETE" });
   }

@@ -1,0 +1,28 @@
+# Tareas de implementación
+
+Los resultados esperados están en el [delta de task-board](specs/task-board/spec.md) y el enfoque técnico está en el [diseño](design.md). La aceptación corresponde al [paso 5 del plan incremental](../../../../docs/IMPLEMENTATION_PLAN.md#5-entregar-selector-arrastre-y-reordenamiento-accesible).
+
+## 1. Movimiento en la API
+
+- [x] 1.1 Añadir el caso de uso de movimiento y la ruta privada con los modos de selector y posición. Guardar el cambio de estado y el orden bajo el bloqueo de cuenta en una transacción y devolver el resumen al confirmar. Probar con HTTPX y PostgreSQL real las seis transiciones en ambos modos, el estado actual, los destinos al inicio, en medio, al final y vacíos, el reordenamiento dentro de una columna y el orden relativo de tareas existentes con huecos. Comprobar el resultado consultando el tablero de nuevo. (RF-19–24, CA-10–12)
+- [x] 1.2 Validar ambos cuerpos y documentar las respuestas en OpenAPI. Extender las pruebas de API para comprobar el origen de las escrituras, sesión ausente, vencida, invalidada o sin verificar, el mismo `404` para la tarea movida ajena o inexistente y el mismo `409` para referencias ajenas, ausentes o en otra columna. Comprobar `422` para entradas inválidas o autorreferencias y verificar que los rechazos conservan las tareas y posiciones. (RF-12–13, RF-22, CA-05, SEG-01)
+
+## 2. Controles, arrastre y estados de la web
+
+- [x] 2.1 Extender el cliente y el flujo de guardado de `BoardPage` para enviar movimientos, conservar la caché confirmada y mostrar la vista provisional con sus contadores. Añadir los mensajes accesibles de progreso, éxito y error y reutilizar el manejo de sesión. Cubrir con Vitest y React Testing Library el éxito solo tras responder, la restauración ante fallo, el rechazo de movimientos solapados y la salida de sesión ante un `401`. (RF-22–24, RF-30, RF-33, CA-16, REN-06, UX-04, UX-09)
+- [x] 2.2 Añadir por tarjeta el selector y los botones «Subir» y «Bajar». Probar selección del estado actual sin escritura, colocación al final al elegir otro estado, referencias correctas al subir y bajar, botones de límite inactivos, nombres accesibles y foco en la misma tarjeta después de moverla. (RF-19, RF-21, CA-12, CA-22, UX-07, UX-09)
+- [x] 2.3 Integrar `@dnd-kit/react` con asa dedicada y áreas de entrega dentro de las listas y en columnas vacías. Probar el cálculo de referencia para el inicio, medio y final, y comprobar que cancelar, soltar fuera o soltar en el mismo lugar descarta la vista provisional sin escribir. Verificar en navegador que se puede abrir el detalle sin iniciar el arrastre. (RF-20–21, RF-24, CA-11–12, REN-06)
+- [x] 2.4 Habilitar el desplazamiento horizontal del tablero en móvil. Comprobar en un viewport de 390 px que se recorren las tres columnas dentro del contenedor sin desbordar el documento y que se puede cambiar de estado con el selector. (RF-25, CA-21, UX-05)
+
+## 3. Verificación integrada
+
+- [x] 3.1 Usar Playwright con PostgreSQL y Mailpit y una cuenta sintética. Finalizar directamente y reabrir, contrastar la colocación al final por selector con la posición elegida por arrastre, soltar en una columna vacía y comprobar contadores. Reordenar dentro de una columna con arrastre y con ambos botones, editar una tarjeta, mantener el estado elegido y verificar el orden tras recargar y volver a iniciar sesión. Comprobar que el escenario móvil puede alcanzar las tres columnas y encontrar la tarjeta en el destino. (RF-19–25, CA-10–12, CA-21–22)
+- [ ] 3.2 Revisar el tablero con axe y recorrer manualmente el selector y los botones con teclado y VoiceOver en Safari. Comprobar nombres, foco visible, foco tras mover, contraste y anuncios de guardado, confirmación y fallo. Registrar navegador, dispositivo y resultado. (CA-22, UX-04, UX-07–10)
+- [x] 3.3 Ejecutar Ruff, Pyright, Pytest con `TEST_DATABASE_URL`, `pnpm -C apps/web run check`, `pnpm -C apps/web run typecheck`, Vitest, la compilación de Vite y `pnpm -C tests/e2e run test` con los servicios del recorrido disponibles. Registrar la evidencia de aceptación del paso 5 y cualquier verificación pendiente.
+
+## Evidencia
+
+- PostgreSQL 17 y HTTPX. Pasaron 72 pruebas de Pytest, incluidas 35 del tablero. Se comprobaron las seis transiciones en ambos modos, los huecos existentes, la persistencia del orden, la validación y el aislamiento. Pasaron Ruff y Pyright.
+- Node 24.15.0 y pnpm 12.21.0. Pasaron Ultracite, TypeScript, las 20 pruebas de Vitest y la compilación de Vite. La cobertura incluye orden provisional, confirmación, restauración de estado y contadores, foco y expiración de sesión durante un movimiento.
+- Chromium con PostgreSQL y Mailpit locales. Pasaron los 8 recorridos de Playwright. El recorrido del paso 5 comprobó arrastre a inicio, medio, final y columna vacía, cancelación, soltado fuera y en la posición original, los controles de teclado, persistencia y desplazamiento a 390 px. axe obtuvo cero infracciones en el tablero de escritorio, tras un conflicto y en el tablero móvil.
+- Safari 27.0.1 en macOS 27.0.1. Se observaron nombres en el árbol de accesibilidad, foco visible, funcionamiento de «Subir» y «Bajar» con teclado, y selector con foco en la tarjeta después de cambiar de columna. En una instancia local temporal se comprobó «Guardando movimiento…» con una demora controlada, «Movimiento guardado.» tras HTTP `200` y la restauración del orden, estado y foco con un HTTP `409` simulado. El interruptor de VoiceOver se activó con autorización y se restauró a desactivado. Queda pendiente confirmar la salida hablada. La sesión remota permitió inspeccionar el árbol de Safari, pero no acceder al audio ni al panel de subtítulos de VoiceOver.

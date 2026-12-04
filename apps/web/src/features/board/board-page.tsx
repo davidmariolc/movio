@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -11,14 +11,16 @@ import {
   getBoard,
   writeBoard,
 } from "./board-api";
-import type { BoardChange, TaskCard } from "./board-api";
+import type { Board, BoardChange, TaskCard, TaskMove } from "./board-api";
 import { BoardColumns } from "./board-columns";
+import { moveTask } from "./board-order";
 import { TaskDialog } from "./task-dialog";
 
 const successMessage: Record<BoardChange["type"], string> = {
   create: "Tarea creada.",
   delete: "Tarea eliminada.",
   edit: "Cambios guardados.",
+  move: "Movimiento guardado.",
 };
 
 export const BoardPage = ({
@@ -42,11 +44,43 @@ export const BoardPage = ({
   });
   const currentWrite = useRef<AbortController | null>(null);
   const createButton = useRef<HTMLButtonElement>(null);
+  const columnsContainer = useRef<HTMLDivElement>(null);
   const previousFocus = useRef<HTMLButtonElement | null>(null);
+  const moveFocus = useRef<{
+    control: string;
+    taskId: string;
+    trigger: HTMLElement;
+  } | null>(null);
   const [view, setView] = useState<"create" | TaskCard | null>(null);
   const [notice, setNotice] = useState("");
   const [pending, setPending] = useState(false);
+  const [provisionalBoard, setProvisionalBoard] = useState<Board>();
+  const [moveError, setMoveError] = useState("");
   const unauthorized = isUnauthorized(board.error);
+  const visibleBoard = provisionalBoard ?? board.data;
+
+  useLayoutEffect(() => {
+    const focus = moveFocus.current;
+    if (!focus || provisionalBoard) {
+      return;
+    }
+    moveFocus.current = null;
+    if (
+      document.activeElement !== document.body &&
+      document.activeElement !== focus.trigger
+    ) {
+      return;
+    }
+    const card = columnsContainer.current?.querySelector(
+      `[data-task-id="${focus.taskId}"]`
+    );
+    const control = card?.querySelector<HTMLElement>(
+      `[data-move-control="${focus.control}"]:not(:disabled)`
+    );
+    (
+      control ?? card?.querySelector<HTMLButtonElement>("[data-task-title]")
+    )?.focus();
+  }, [provisionalBoard]);
 
   useEffect(
     () => () => {
@@ -82,12 +116,14 @@ export const BoardPage = ({
         } else {
           void queryClient.invalidateQueries({
             queryKey: detailKey,
-            refetchType: "none",
+            refetchType: change.type === "move" ? "active" : "none",
           });
         }
       }
       setNotice(successMessage[change.type]);
-      setView(null);
+      if (change.type !== "move") {
+        setView(null);
+      }
     };
     await persist()
       .catch((error: unknown) => {
@@ -106,6 +142,29 @@ export const BoardPage = ({
           setPending(false);
         }
       });
+  };
+
+  const submitMove = async (move: TaskMove, trigger?: HTMLElement) => {
+    if (currentWrite.current || !board.data) {
+      return;
+    }
+    const proposed = moveTask(board.data, move);
+    if (!proposed) {
+      return;
+    }
+    const control = trigger?.dataset.moveControl;
+    if (trigger && control && trigger === document.activeElement) {
+      moveFocus.current = { control, taskId: move.taskId, trigger };
+    }
+    setMoveError("");
+    setNotice("");
+    setProvisionalBoard(proposed);
+    try {
+      await save({ ...move, type: "move" });
+    } catch (error) {
+      setMoveError(requestErrorMessage(error));
+    }
+    setProvisionalBoard(undefined);
   };
 
   if (unauthorized) {
@@ -129,7 +188,7 @@ export const BoardPage = ({
           </Button>
         </div>
       </header>
-      <div className="mx-auto grid max-w-7xl gap-5 px-5 py-8 sm:px-8 lg:gap-8 lg:py-10">
+      <div className="mx-auto grid max-w-7xl grid-cols-[minmax(0,1fr)] gap-5 px-5 py-8 sm:px-8 lg:gap-8 lg:py-10">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-3xl font-semibold tracking-tight lg:text-4xl">
             Tu tablero
@@ -153,9 +212,19 @@ export const BoardPage = ({
             {requestErrorMessage(logoutError)}
           </Alert>
         ) : null}
-        {notice ? (
-          <output className="text-sm font-medium text-primary">{notice}</output>
-        ) : null}
+        <output
+          aria-atomic="true"
+          className={
+            notice || provisionalBoard
+              ? "text-sm font-medium text-primary"
+              : "sr-only"
+          }
+        >
+          {provisionalBoard && !notice && !moveError
+            ? "Guardando movimiento…"
+            : notice}
+        </output>
+        {moveError ? <Alert variant="destructive">{moveError}</Alert> : null}
         {board.isPending ? (
           <output className="text-sm text-muted-foreground">
             Cargando tablero…
@@ -178,12 +247,18 @@ export const BoardPage = ({
             </Button>
           </div>
         ) : null}
-        {board.data ? (
+        {visibleBoard ? (
           <BoardColumns
-            board={board.data}
+            board={visibleBoard}
+            containerRef={columnsContainer}
+            movementDisabled={pending || Boolean(provisionalBoard)}
+            onMove={(move, trigger) => {
+              void submitMove(move, trigger);
+            }}
             onOpen={(task, trigger) => {
               previousFocus.current = trigger;
               setNotice("");
+              setMoveError("");
               setView(task);
             }}
           />

@@ -1,7 +1,7 @@
 from hashlib import sha256
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.features.auth.models import Account
@@ -13,6 +13,7 @@ from app.features.tasks.schemas import (
     TaskCreated,
     TaskDetail,
     TaskInput,
+    TaskMove,
 )
 
 
@@ -126,4 +127,56 @@ class TaskService:
         with self.db.begin() as session:
             lock_board(session, owner)
             session.delete(get_task(session, owner, task_id))
+            return read_board(session, owner)
+
+    def move(self, owner: UUID, task_id: UUID, data: TaskMove) -> Board:
+        with self.db.begin() as session:
+            lock_board(session, owner)
+            task = get_task(session, owner, task_id)
+            origin = task.status
+            destination = data.status
+            if data.mode == "status" and origin == destination:
+                return read_board(session, owner)
+
+            columns: dict[TaskStatus, list[Task]] = {origin: [], destination: []}
+            rows = session.scalars(
+                select(Task)
+                .where(Task.user_id == owner, Task.status.in_(columns))
+                .order_by(Task.position)
+            )
+            for row in rows:
+                columns[row.status].append(row)
+
+            target = columns[destination]
+            previous_order = list(target)
+            columns[origin].remove(task)
+            before_id = data.before_task_id if data.mode == "position" else None
+            index = len(target)
+            if before_id is not None:
+                reference_index = next(
+                    (
+                        i
+                        for i, candidate in enumerate(target)
+                        if candidate.id == before_id
+                    ),
+                    None,
+                )
+                if reference_index is None:
+                    raise TaskError(
+                        409,
+                        "move_reference_unavailable",
+                        "La posición ya no está disponible. "
+                        "Actualiza el tablero e inténtalo de nuevo.",
+                    )
+                index = reference_index
+            target.insert(index, task)
+            if origin == destination and target == previous_order:
+                return read_board(session, owner)
+
+            session.execute(text("SET CONSTRAINTS task_order DEFERRED"))
+            task.status = destination
+            for column in columns.values():
+                for position, row in enumerate(column):
+                    row.position = position
+            session.flush()
             return read_board(session, owner)

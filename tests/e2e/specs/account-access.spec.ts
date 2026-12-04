@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type APIRequestContext, type Page, expect, test } from "@playwright/test";
+import AxeBuilder from "@axe-core/playwright";
+import { type APIRequestContext, type Locator, type Page, expect, test } from "@playwright/test";
 
 const mailpitUrl = process.env.MOVIO_MAILPIT_URL;
 const password = "Contraseña sintética para Movio 🔐";
@@ -163,6 +164,7 @@ test("gestiona tareas privadas, conserva su orden y confirma el borrado", async 
     "Pendiente", "En progreso", "Finalizada",
   ]);
   const pending = page.getByRole("region", { name: "Pendiente" });
+  const pendingTitles = pending.locator("[data-task-title]");
   for (const name of ["Pendiente", "En progreso", "Finalizada"]) {
     await expect(page.getByRole("region", { name }).getByText("0 tareas", { exact: true })).toBeVisible();
   }
@@ -188,15 +190,15 @@ test("gestiona tareas privadas, conserva su orden y confirma el borrado", async 
   await description.fill(maxDescription);
   await save.click();
   await expect(create).toBeHidden();
-  await expect(pending.getByRole("button")).toHaveText([duplicateTitle]);
+  await expect(pendingTitles).toHaveText([duplicateTitle]);
   await expect(pending.getByText("1 tarea", { exact: true })).toBeVisible();
 
   await newTask.click();
   await title.fill(duplicateTitle);
   await save.click();
   await expect(create).toBeHidden();
-  await expect(pending.getByRole("button")).toHaveText([duplicateTitle, duplicateTitle]);
-  await pending.getByRole("button", { name: duplicateTitle }).first().click();
+  await expect(pendingTitles).toHaveText([duplicateTitle, duplicateTitle]);
+  await pending.getByRole("button", { name: duplicateTitle, exact: true }).first().click();
   await expect(page.getByText(maxDescription)).toBeVisible();
   await page.getByRole("button", { name: "Editar tarea" }).click();
   const edit = page.getByRole("dialog", { name: "Editar tarea" });
@@ -204,13 +206,13 @@ test("gestiona tareas privadas, conserva su orden y confirma el borrado", async 
   await expect(editTitle).toBeFocused();
   await editTitle.fill("Tarea actualizada");
   await edit.getByRole("button", { name: "Guardar tarea" }).click();
-  await expect(pending.getByRole("button")).toHaveText(["Tarea actualizada", duplicateTitle]);
+  await expect(pendingTitles).toHaveText(["Tarea actualizada", duplicateTitle]);
   await page.reload();
-  await expect(pending.getByRole("button")).toHaveText(["Tarea actualizada", duplicateTitle]);
+  await expect(pendingTitles).toHaveText(["Tarea actualizada", duplicateTitle]);
 
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.locator("body").evaluate((body) => body.scrollWidth)).toBeLessThanOrEqual(390);
-  const remaining = pending.getByRole("button", { name: duplicateTitle });
+  const remaining = pending.getByRole("button", { name: duplicateTitle, exact: true });
   await remaining.focus();
   await page.keyboard.press("Enter");
   const remove = page.getByRole("button", { name: "Eliminar tarea" });
@@ -226,10 +228,192 @@ test("gestiona tareas privadas, conserva su orden y confirma el borrado", async 
   await confirm.getByRole("button", { name: "Confirmar eliminación" }).click();
   await expect(page.getByText("Tarea eliminada.")).toBeVisible();
   await expect(newTask).toBeFocused();
-  await expect(pending.getByRole("button")).toHaveText(["Tarea actualizada"]);
+  await expect(pendingTitles).toHaveText(["Tarea actualizada"]);
   await expect(pending.getByText("1 tarea", { exact: true })).toBeVisible();
   await page.reload();
-  await expect(pending.getByRole("button")).toHaveText(["Tarea actualizada"]);
+  await expect(pendingTitles).toHaveText(["Tarea actualizada"]);
+});
+
+const savedMovement = (page: Page) =>
+  page.waitForResponse((response) =>
+    response.request().method() === "PATCH" && response.url().endsWith("/move")
+  );
+
+const startDrag = async (page: Page, title: string) => {
+  const handle = page.getByRole("listitem")
+    .filter({ has: page.getByRole("button", { name: title, exact: true }) })
+    .locator("[data-drag-handle]");
+  await handle.scrollIntoViewIfNeeded();
+  const point = await handle.boundingBox();
+  if (!point) {
+    throw new Error(`No se encontró el asa de ${title}.`);
+  }
+  await page.mouse.move(point.x + point.width / 2, point.y + point.height / 2);
+  await page.mouse.down();
+};
+
+const dropCard = async (page: Page, title: string, target: Locator, offset: number) => {
+  await startDrag(page, title);
+  const point = await target.boundingBox();
+  if (!point) {
+    throw new Error("No se encontró el destino del arrastre.");
+  }
+  await page.mouse.move(point.x + point.width / 2, point.y + offset, { steps: 12 });
+  const saved = savedMovement(page);
+  await page.mouse.up();
+  expect((await saved).ok()).toBe(true);
+  await expect(page.getByText("Movimiento guardado.")).toBeVisible();
+};
+
+test("mueve y reordena tarjetas con selector, arrastre y teclado", async ({ page, request }) => {
+  test.skip(!mailpitUrl, "Define MOVIO_MAILPIT_URL para incluir el flujo de tablero.");
+  const email = await verifiedAccount(page, request);
+  await login(page, email);
+  const pending = page.getByRole("region", { name: "Pendiente" });
+  const progress = page.getByRole("region", { name: "En progreso" });
+  const completed = page.getByRole("region", { name: "Finalizada" });
+  const titles = (column: Locator) => column.locator("[data-task-title]");
+  const chooseStatus = async (title: string, status: string) => {
+    const saved = savedMovement(page);
+    await page.getByRole("combobox", { name: `Estado de ${title}` }).selectOption(status);
+    expect((await saved).ok()).toBe(true);
+    await expect(page.getByText("Movimiento guardado.")).toBeVisible();
+  };
+  const first = "Revisar expediente";
+  const second = "Enviar informe";
+  const third = "Preparar envío";
+  const fourth = "Leer acta";
+  const edited = "Enviar informe firmado";
+
+  for (const title of [first, second, third, fourth]) {
+    await page.getByRole("button", { name: "Nueva tarea" }).click();
+    const dialog = page.getByRole("dialog", { name: "Nueva tarea" });
+    await dialog.getByLabel("Título").fill(title);
+    await dialog.getByRole("button", { name: "Guardar tarea" }).click();
+    await expect(dialog).toBeHidden();
+  }
+
+  await chooseStatus(first, "completed");
+  await expect(titles(completed)).toHaveText([first]);
+  await chooseStatus(first, "pending");
+  await expect(titles(pending)).toHaveText([second, third, fourth, first]);
+  await chooseStatus(second, "completed");
+  await chooseStatus(third, "completed");
+  await expect(titles(completed)).toHaveText([second, third]);
+
+  await dropCard(page, fourth, completed.getByRole("listitem").nth(1), 12);
+  await expect(titles(completed)).toHaveText([second, fourth, third]);
+  await dropCard(page, first, progress, 80);
+  await expect(titles(progress)).toHaveText([first]);
+  await expect(progress.getByText("1 tarea", { exact: true })).toBeVisible();
+  await expect(pending.getByText("0 tareas", { exact: true })).toBeVisible();
+  await dropCard(page, third, completed.getByRole("listitem").first(), 12);
+  await expect(titles(completed)).toHaveText([third, second, fourth]);
+  const lastTask = completed.getByRole("listitem").last();
+  const lastBounds = await lastTask.boundingBox();
+  if (!lastBounds) {
+    throw new Error("No se encontró la última tarea.");
+  }
+  await dropCard(page, second, lastTask, lastBounds.height - 10);
+  await expect(titles(completed)).toHaveText([third, fourth, second]);
+  await dropCard(page, second, completed.getByRole("listitem").nth(1), 12);
+  await expect(titles(completed)).toHaveText([third, second, fourth]);
+
+  const writes: string[] = [];
+  page.on("request", (outgoing) => {
+    if (outgoing.url().endsWith("/move")) {
+      writes.push(outgoing.url());
+    }
+  });
+  const point = await pending.boundingBox();
+  if (!point) {
+    throw new Error("No se encontró la columna Pendiente.");
+  }
+  await startDrag(page, fourth);
+  await page.mouse.move(point.x + 40, point.y + 90, { steps: 10 });
+  await expect(pending.getByText("1 tarea", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await expect(pending.getByText("0 tareas", { exact: true })).toBeVisible();
+  await startDrag(page, fourth);
+  await page.mouse.move(18, 18, { steps: 10 });
+  await page.mouse.up();
+  const samePosition = await lastTask.boundingBox();
+  if (!samePosition) {
+    throw new Error("No se encontró la tarjeta en su posición original.");
+  }
+  await startDrag(page, fourth);
+  await page.mouse.move(samePosition.x + samePosition.width / 2, samePosition.y + 30, { steps: 10 });
+  await page.mouse.up();
+  await expect(titles(completed)).toHaveText([third, second, fourth]);
+  const detailTrigger = completed.getByRole("button", { name: fourth, exact: true });
+  await detailTrigger.click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await expect(detailTrigger).toBeFocused();
+  expect(writes).toHaveLength(0);
+
+  const up = page.getByRole("button", { name: `Subir ${second}` });
+  await up.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByText("Movimiento guardado.")).toBeVisible();
+  await expect(titles(completed)).toHaveText([second, third, fourth]);
+  const open = completed.getByRole("button", { name: second, exact: true });
+  await expect(open).toBeFocused();
+  const down = page.getByRole("button", { name: `Bajar ${second}` });
+  await down.focus();
+  await page.keyboard.press("Space");
+  await expect(page.getByText("Movimiento guardado.")).toBeVisible();
+  await expect(titles(completed)).toHaveText([third, second, fourth]);
+  await expect(down).toBeFocused();
+  await open.click();
+  await page.getByRole("button", { name: "Editar tarea" }).click();
+  const edit = page.getByRole("dialog", { name: "Editar tarea" });
+  await edit.getByLabel("Título").fill(edited);
+  await edit.getByRole("button", { name: "Guardar tarea" }).click();
+  await expect(edit).toBeHidden();
+  await page.getByRole("combobox", { name: `Estado de ${edited}` }).selectOption("completed");
+  await expect(titles(completed)).toHaveText([third, edited, fourth]);
+  expect(writes).toHaveLength(2);
+
+  await page.reload();
+  await expect(titles(completed)).toHaveText([third, edited, fourth]);
+  await page.getByRole("button", { name: "Cerrar sesión" }).click();
+  await expect(page.getByRole("heading", { name: "Iniciar sesión" })).toBeVisible();
+  await login(page, email);
+  await expect(titles(completed)).toHaveText([third, edited, fourth]);
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+
+  const movePattern = "**/api/v1/tasks/*/move";
+  await page.route(movePattern, async (route) => {
+    await route.fulfill({
+      status: 409,
+      json: { code: "move_reference_unavailable", message: "La posición ya no está disponible." },
+    });
+  });
+  const blocked = page.getByRole("button", { name: `Subir ${edited}` });
+  await blocked.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("alert")).toHaveText("La posición ya no está disponible.");
+  await expect(titles(completed)).toHaveText([third, edited, fourth]);
+  await expect(blocked).toBeFocused();
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await page.unroute(movePattern);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  const columns = page.locator("[data-board-columns]");
+  expect(await page.locator("body").evaluate((body) => body.scrollWidth)).toBeLessThanOrEqual(390);
+  for (const column of [pending, progress, completed]) {
+    await column.scrollIntoViewIfNeeded();
+    await expect(column.getByRole("heading")).toBeInViewport();
+  }
+  expect(await columns.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
+  await chooseStatus(first, "completed");
+  await completed.scrollIntoViewIfNeeded();
+  await expect(titles(completed)).toHaveText([third, edited, fourth, first]);
+  await expect(completed.getByText("4 tareas", { exact: true })).toBeInViewport();
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
 });
 
 test("cierra solo la sesión actual y al recuperar revoca las dos sesiones abiertas", async ({

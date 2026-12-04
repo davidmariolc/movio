@@ -17,6 +17,7 @@ from app.main import create_app
 ORIGIN = "https://movio.example.com"
 BOARD = "/api/v1/board"
 TASKS = "/api/v1/tasks"
+MOVE_TO_PENDING = {"mode": "status", "status": "pending"}
 
 
 @pytest.fixture
@@ -121,6 +122,7 @@ def test_every_private_operation_requires_authorization(
         ("POST", TASKS, {"title": "Tarea nueva"}),
         ("PUT", f"{TASKS}/{ids[0]}", {"title": "Reemplazo"}),
         ("DELETE", f"{TASKS}/{ids[0]}", None),
+        ("PATCH", f"{TASKS}/{ids[0]}/move", MOVE_TO_PENDING),
     ):
         response = client.request(
             method,
@@ -318,6 +320,7 @@ def test_account_isolation_and_origin_validation(
             ("POST", TASKS, {"title": "Otra tarea"}),
             ("PUT", path, {"title": "Cambio"}),
             ("DELETE", path, None),
+            ("PATCH", f"{path}/move", MOVE_TO_PENDING),
         ):
             assert (
                 client.request(method, address, headers=headers, json=data).status_code
@@ -345,3 +348,141 @@ def test_openapi_describes_the_board_contract() -> None:
         assert {"200", "401", "403", "404", "422", "503"} <= detail[method][
             "responses"
         ].keys()
+    move = paths[f"{TASKS}/{{task_id}}/move"]["patch"]
+    assert {"200", "401", "403", "404", "409", "422", "503"} <= move["responses"].keys()
+    assert "Cache-Control" in move["responses"]["200"]["headers"]
+    body = move["requestBody"]["content"]["application/json"]["schema"]
+    assert set(body["discriminator"]["mapping"]) == {"status", "position"}
+
+
+@pytest.mark.parametrize("mode", ["status", "position"])
+@pytest.mark.parametrize(
+    ("source", "destination"),
+    [(source, dest) for source in TaskStatus for dest in TaskStatus if source != dest],
+)
+def test_move_between_any_two_statuses(
+    client: TestClient,
+    auth_service: AuthService,
+    mode: str,
+    source: TaskStatus,
+    destination: TaskStatus,
+) -> None:
+    owner, headers = account(auth_service)
+    first, task, last = map(str, seed_tasks(auth_service, owner, source))
+    target = list(map(str, seed_tasks(auth_service, owner, destination)))
+    data = {"mode": mode, "status": destination.value}
+    if mode == "position":
+        data["before_task_id"] = target[1]
+    response = client.patch(f"{TASKS}/{task}/move", json=data, headers=headers)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    board = response.json()
+    assert board == client.get(BOARD, headers=headers).json()
+    columns = {
+        column["status"]: [card["id"] for card in column["tasks"]]
+        for column in board["columns"]
+    }
+    assert columns[source] == [first, last]
+    assert columns[destination] == (
+        [*target, task] if mode == "status" else [target[0], task, *target[1:]]
+    )
+    detail = client.get(f"{TASKS}/{task}", headers=headers).json()
+    assert detail["status"] == destination
+    assert detail["description"] == "Descripción 1"
+
+
+def test_move_to_first_last_and_empty_with_gaps_in_saved_order(
+    client: TestClient, auth_service: AuthService
+) -> None:
+    owner, headers = account(auth_service)
+    first, removed, last = map(str, seed_tasks(auth_service, owner, TaskStatus.PENDING))
+    assert client.delete(f"{TASKS}/{removed}", headers=headers).status_code == 200
+    path = f"{TASKS}/{last}/move"
+
+    def persisted() -> list[tuple[str, TaskStatus, int]]:
+        with auth_service.db() as session:
+            tasks = session.scalars(
+                select(Task).where(Task.user_id == owner).order_by(Task.position)
+            )
+            return [(str(task.id), task.status, task.position) for task in tasks]
+
+    for data in (
+        MOVE_TO_PENDING,
+        MOVE_TO_PENDING | {"mode": "position", "before_task_id": None},
+    ):
+        response = client.patch(path, json=data, headers=headers)
+        assert response.status_code == 200
+        assert persisted() == [
+            (first, TaskStatus.PENDING, 0),
+            (last, TaskStatus.PENDING, 2),
+        ]
+
+    for destination, before, expected in (
+        (
+            TaskStatus.PENDING,
+            first,
+            [(last, TaskStatus.PENDING, 0), (first, TaskStatus.PENDING, 1)],
+        ),
+        (
+            TaskStatus.PENDING,
+            None,
+            [(first, TaskStatus.PENDING, 0), (last, TaskStatus.PENDING, 1)],
+        ),
+    ):
+        response = client.patch(
+            path,
+            json={"mode": "position", "status": destination, "before_task_id": before},
+            headers=headers,
+        )
+        assert response.status_code == 200
+        assert persisted() == expected
+
+    moved = client.patch(
+        path,
+        json={"mode": "position", "status": "completed", "before_task_id": None},
+        headers=headers,
+    )
+    assert moved.status_code == 200
+    assert moved.json()["columns"][2]["tasks"] == [{"id": last, "title": "Tarea 2"}]
+    assert moved.json() == client.get(BOARD, headers=headers).json()
+
+
+def test_move_rejects_invalid_or_unavailable_references_without_changes(
+    client: TestClient, auth_service: AuthService
+) -> None:
+    owner, headers = account(auth_service)
+    second_owner, second_headers = account(auth_service)
+    task, other_column, _ = map(
+        str, seed_tasks(auth_service, owner, TaskStatus.PENDING)
+    )
+    foreign, *_ = map(str, seed_tasks(auth_service, second_owner, TaskStatus.COMPLETED))
+    initial = client.get(BOARD, headers=headers).json()
+    second_initial = client.get(BOARD, headers=second_headers).json()
+    unavailable = [
+        client.patch(f"{TASKS}/{target}/move", json=MOVE_TO_PENDING, headers=headers)
+        for target in (foreign, uuid4())
+    ]
+    assert all(response.status_code == 404 for response in unavailable)
+    assert unavailable[0].json() == unavailable[1].json()
+
+    data = {"mode": "position", "status": "completed"}
+    path = f"{TASKS}/{task}/move"
+    conflicts = [
+        client.patch(path, json=data | {"before_task_id": ref}, headers=headers)
+        for ref in (foreign, str(uuid4()), other_column)
+    ]
+    assert all(response.status_code == 409 for response in conflicts)
+    assert all(response.json() == conflicts[0].json() for response in conflicts)
+    for invalid in (
+        {},
+        data,
+        data | {"before_task_id": task},
+        data | {"before_task_id": "inválida"},
+        MOVE_TO_PENDING | {"status": "inválido"},
+        MOVE_TO_PENDING | {"before_task_id": None},
+    ):
+        response = client.patch(path, json=invalid, headers=headers)
+        assert response.status_code == 422
+        assert response.json()["fields"]
+    assert client.get(BOARD, headers=headers).json() == initial
+    assert client.get(BOARD, headers=second_headers).json() == second_initial

@@ -25,6 +25,7 @@ from app.features.tasks.schemas import (
     TaskCreated,
     TaskDetail,
     TaskInput,
+    TaskMove,
 )
 from app.features.tasks.service import TaskError, TaskService
 
@@ -35,6 +36,8 @@ FIELD_ERRORS = {
     "description": DESCRIPTION_ERROR,
     "idempotency-key": "Envía una clave de creación válida.",
     "task_id": "El identificador de la tarea no es válido.",
+    "status": "Selecciona un estado válido.",
+    "before_task_id": "Indica otra tarjeta como referencia o el final de la columna.",
 }
 
 
@@ -61,7 +64,7 @@ class TaskRoute(APIRoute):
                 fields: dict[str, str] = {}
                 for issue in error.errors():
                     field = str(issue["loc"][-1]).lower()
-                    if field in FIELD_ERRORS:
+                    if field in FIELD_ERRORS and issue.get("type") != "extra_forbidden":
                         fields[field] = FIELD_ERRORS[field]
                     else:
                         fields["body"] = "Revisa los datos de la solicitud."
@@ -187,3 +190,23 @@ def edit(task_id: UUID, data: TaskInput, owner: Writer, tasks: Tasks) -> Board:
 )
 def delete(task_id: UUID, owner: Writer, tasks: Tasks) -> Board:
     return tasks.delete(owner, task_id)
+
+
+@router.patch(
+    "/tasks/{task_id}/move",
+    summary="Mover o reordenar una tarea",
+    description=(
+        "Cambia de estado mediante el selector o coloca la tarjeta "
+        "antes de una referencia. Devuelve el tablero después de guardar."
+    ),
+    responses={
+        200: {"headers": PRIVATE_HEADERS},
+        409: {"model": ErrorNotice, "description": "Posición no disponible."},
+    }
+    | MISSING_TASK
+    | WRITE_ERRORS,
+)
+def move(task_id: UUID, data: TaskMove, owner: Writer, tasks: Tasks) -> Board:
+    if data.mode == "position" and data.before_task_id == task_id:
+        raise RequestValidationError([{"loc": ("body", "before_task_id")}])
+    return tasks.move(owner, task_id, data)

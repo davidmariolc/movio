@@ -26,6 +26,12 @@ const second: TaskDetail = {
   status: "completed",
   title: "Enviar el acta",
 };
+const third: TaskDetail = {
+  description: null,
+  id: "17759ca7-cf97-46ed-9b25-0a156b5e0910",
+  status: "pending",
+  title: "Preparar el resumen",
+};
 
 const board = (tasks: TaskDetail[] = []) => ({
   columns: ["pending", "in_progress", "completed"].map((status) => ({
@@ -298,4 +304,171 @@ test("descarta la respuesta tardía de una cuenta al iniciar sesión con otra", 
   expect(
     client.getQueriesData({ queryKey: boardQueryKey }).map(([, data]) => data)
   ).toEqual([board([second])]);
+});
+
+test("muestra el movimiento provisional y confirma solo al recibir la respuesta", async () => {
+  const original = board([first, second]);
+  const moved = board([second, { ...first, status: "completed" }]);
+  let confirmed = false;
+  const delayedResponse = async () => {
+    await vi.waitUntil(() => confirmed);
+    return Response.json(moved);
+  };
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockImplementation((path, options) => {
+      if (path === "/api/v1/board") {
+        return Promise.resolve(Response.json(original));
+      }
+      if (path === `/api/v1/tasks/${first.id}/move`) {
+        expect(options?.method).toBe("PATCH");
+        expect(options?.body).toBe(
+          JSON.stringify({ mode: "status", status: "completed" })
+        );
+        return delayedResponse();
+      }
+      return Promise.resolve(noContent());
+    });
+  const client = renderBoard(fetch);
+  const selector = await screen.findByRole("combobox", {
+    name: `Estado de ${first.title}`,
+  });
+  selector.focus();
+  fireEvent.change(selector, { target: { value: "pending" } });
+  expect(
+    fetch.mock.calls.filter(([, options]) => options?.method === "PATCH")
+  ).toHaveLength(0);
+  fireEvent.change(selector, { target: { value: "completed" } });
+
+  const destination = within(
+    screen.getByRole("region", { name: "Finalizada" })
+  );
+  const movedSelector = destination.getByRole<HTMLSelectElement>("combobox", {
+    name: `Estado de ${first.title}`,
+  });
+  expect(movedSelector.disabled).toBe(true);
+  expect(destination.getByText("2")).toBeTruthy();
+  expect(destination.getAllByRole("listitem")[1]?.textContent).toContain(
+    first.title
+  );
+  expect(screen.getByText("Guardando movimiento…")).toBeTruthy();
+  expect(screen.queryByText("Movimiento guardado.")).toBeNull();
+  expect(client.getQueriesData({ queryKey: boardQueryKey })[0]?.[1]).toEqual(
+    original
+  );
+  fireEvent.change(movedSelector, { target: { value: "in_progress" } });
+  confirmed = true;
+  await screen.findByText("Movimiento guardado.");
+  expect(
+    fetch.mock.calls.filter(([, options]) => options?.method === "PATCH")
+  ).toHaveLength(1);
+  expect(movedSelector.value).toBe("completed");
+  expect(movedSelector.disabled).toBe(false);
+  expect(document.activeElement).toBe(movedSelector);
+  expect(client.getQueriesData({ queryKey: boardQueryKey })[0]?.[1]).toEqual(
+    moved
+  );
+});
+
+test("restaura estado, orden y contadores cuando el movimiento falla", async () => {
+  const original = board([first, third]);
+  const client = renderBoard((path) => {
+    if (path === "/api/v1/board") {
+      return Promise.resolve(Response.json(original));
+    }
+    if (path === `/api/v1/tasks/${first.id}/move`) {
+      return Promise.resolve(
+        failure(409, "La posición ya no está disponible.")
+      );
+    }
+    return Promise.resolve(noContent());
+  });
+  const selector = await screen.findByRole("combobox", {
+    name: `Estado de ${first.title}`,
+  });
+  selector.focus();
+  fireEvent.change(selector, { target: { value: "completed" } });
+  await screen.findByText("La posición ya no está disponible.");
+  const pending = within(screen.getByRole("region", { name: "Pendiente" }));
+  expect(pending.getByText("2")).toBeTruthy();
+  expect(pending.getAllByRole("listitem")[0]?.textContent).toContain(
+    first.title
+  );
+  expect(
+    within(screen.getByRole("region", { name: "Finalizada" })).getByText("0")
+  ).toBeTruthy();
+  expect(document.activeElement).toBe(
+    pending.getByRole("combobox", { name: `Estado de ${first.title}` })
+  );
+  expect(client.getQueriesData({ queryKey: boardQueryKey })[0]?.[1]).toEqual(
+    original
+  );
+  expect(screen.queryByText("Movimiento guardado.")).toBeNull();
+});
+
+test("sube y baja una tarjeta con la referencia esperada y conserva el foco", async () => {
+  const requests: unknown[] = [];
+  renderBoard((path, options) => {
+    if (path === "/api/v1/board") {
+      return Promise.resolve(Response.json(board([first, third])));
+    }
+    if (path === `/api/v1/tasks/${third.id}/move`) {
+      requests.push(options?.body);
+      const tasks = requests.length === 1 ? [third, first] : [first, third];
+      return Promise.resolve(Response.json(board(tasks)));
+    }
+    return Promise.resolve(noContent());
+  });
+  const up = await screen.findByRole<HTMLButtonElement>("button", {
+    name: `Subir ${third.title}`,
+  });
+  const down = screen.getByRole<HTMLButtonElement>("button", {
+    name: `Bajar ${third.title}`,
+  });
+  expect(down.disabled).toBe(true);
+  up.focus();
+  fireEvent.click(up);
+  await screen.findByText("Movimiento guardado.");
+  expect(up.disabled).toBe(true);
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: third.title })
+  );
+  down.focus();
+  fireEvent.click(down);
+  await screen.findByText("Movimiento guardado.");
+  expect(down.disabled).toBe(true);
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: third.title })
+  );
+  expect(requests).toEqual([
+    JSON.stringify({
+      mode: "position",
+      status: "pending",
+      before_task_id: first.id,
+    }),
+    JSON.stringify({
+      mode: "position",
+      status: "pending",
+      before_task_id: null,
+    }),
+  ]);
+});
+
+test("un 401 del movimiento retira el tablero privado", async () => {
+  const client = renderBoard((path) => {
+    if (path === "/api/v1/board") {
+      return Promise.resolve(Response.json(board([first])));
+    }
+    if (path === `/api/v1/tasks/${first.id}/move`) {
+      return Promise.resolve(failure(401, "Inicia sesión para continuar."));
+    }
+    return Promise.resolve(noContent());
+  });
+  const selector = await screen.findByRole("combobox", {
+    name: `Estado de ${first.title}`,
+  });
+  fireEvent.change(selector, { target: { value: "completed" } });
+  await screen.findByRole("heading", { name: "Iniciar sesión" });
+  expect(screen.queryByRole("combobox")).toBeNull();
+  expect(client.getQueriesData({ queryKey: boardQueryKey })).toEqual([]);
 });

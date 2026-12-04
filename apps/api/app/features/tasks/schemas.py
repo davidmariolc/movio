@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
@@ -34,6 +34,26 @@ class TaskInput(BaseModel):
     description: (
         Annotated[str, Field(max_length=1000), AfterValidator(validate_text)] | None
     ) = None
+
+
+class TaskStatusMove(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["status"]
+    status: TaskStatus
+
+
+class TaskPositionMove(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["position"]
+    status: TaskStatus
+    before_task_id: Annotated[
+        UUID | None, Field(description="Tarjeta siguiente, o nulo para el final.")
+    ]
+
+
+TaskMove = Annotated[TaskStatusMove | TaskPositionMove, Field(discriminator="mode")]
 
 
 class TaskCard(BaseModel):
