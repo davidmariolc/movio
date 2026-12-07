@@ -1,17 +1,21 @@
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import timedelta
 from secrets import token_urlsafe
-from threading import Barrier
+from threading import Barrier, Event
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import ORMExecuteState, Session
 
 from app.features.auth.models import Account, LoginSession
 from app.features.auth.routes import COOKIE_NAME
 from app.features.auth.service import AuthService, digest
-from app.features.tasks.models import Task, TaskStatus
+from app.features.tasks.models import Task, TaskCreationRequest, TaskStatus
 from app.main import create_app
 
 ORIGIN = "https://movio.example.com"
@@ -34,9 +38,7 @@ def account(
 ) -> tuple[UUID, dict[str, str]]:
     user_id = uuid4()
     email = f"{user_id}@example.com"
-    token = token_urlsafe(32)
     now = auth.clock()
-    last_activity = now - timedelta(days=7) if expired else now
     with auth.db.begin() as session:
         session.add(
             Account(
@@ -47,17 +49,51 @@ def account(
                 verified_at=now if verified else None,
             )
         )
-        session.flush()
+    return user_id, session_headers(auth, user_id, expired=expired, revoked=revoked)
+
+
+def session_headers(
+    auth: AuthService, owner: UUID, *, expired: bool = False, revoked: bool = False
+) -> dict[str, str]:
+    token = token_urlsafe(32)
+    now = auth.clock()
+    last_activity = now - timedelta(days=7) if expired else now
+    with auth.db.begin() as session:
         session.add(
             LoginSession(
                 digest=digest(token),
-                user_id=user_id,
+                user_id=owner,
                 created_at=last_activity,
                 last_activity_at=last_activity,
                 revoked_at=now if revoked else None,
             )
         )
-    return user_id, {"Cookie": f"{COOKIE_NAME}={token}", "Origin": ORIGIN}
+    return {"Cookie": f"{COOKIE_NAME}={token}", "Origin": ORIGIN}
+
+
+@contextmanager
+def fail_after_task_flush(auth: AuthService) -> Iterator[None]:
+    def reject_write(session: Session, _context: object) -> None:
+        if any(isinstance(row, Task) for row in session.new | session.dirty):
+            raise SQLAlchemyError("Fallo de persistencia inducido antes del commit")
+
+    event.listen(auth.db, "after_flush", reject_write)
+    try:
+        yield
+    finally:
+        event.remove(auth.db, "after_flush", reject_write)
+
+
+def task_positions(
+    auth: AuthService, owner: UUID
+) -> list[tuple[UUID, TaskStatus, int]]:
+    with auth.db() as session:
+        tasks = session.scalars(
+            select(Task)
+            .where(Task.user_id == owner)
+            .order_by(Task.status, Task.position)
+        )
+        return [(task.id, task.status, task.position) for task in tasks]
 
 
 def seed_tasks(auth: AuthService, owner: UUID, status: TaskStatus) -> tuple[UUID, ...]:
@@ -233,6 +269,149 @@ def test_simultaneous_creations_get_distinct_positions(
         ).all()
         assert [task.position for task in tasks] == [0, 1]
         assert {task.title for task in tasks} == {"Primera", "Segunda"}
+
+
+def test_creation_and_idempotency_key_roll_back_together(
+    client: TestClient, auth_service: AuthService
+) -> None:
+    owner, headers = account(auth_service)
+    key = "alta-reintentada"
+    headers["Idempotency-Key"] = key
+    payload = {"title": "Enviar informe"}
+
+    with fail_after_task_flush(auth_service):
+        failed = client.post(TASKS, headers=headers, json=payload)
+
+    assert failed.status_code == 503
+    assert failed.json()["code"] == "board_unavailable"
+    with auth_service.db() as session:
+        assert session.get(TaskCreationRequest, (owner, key)) is None
+        assert session.scalars(select(Task).where(Task.user_id == owner)).all() == []
+
+    retried = client.post(TASKS, headers=headers, json=payload)
+    assert retried.status_code == 201
+    task_id = retried.json()["id"]
+    assert task_positions(auth_service, owner) == [
+        (UUID(task_id), TaskStatus.PENDING, 0)
+    ]
+    assert client.post(TASKS, headers=headers, json=payload).json()["id"] == task_id
+
+
+def test_move_rolls_back_state_and_positions_in_both_columns(
+    client: TestClient, auth_service: AuthService
+) -> None:
+    owner, headers = account(auth_service)
+    _, moving, _ = seed_tasks(auth_service, owner, TaskStatus.PENDING)
+    _, before, _ = seed_tasks(auth_service, owner, TaskStatus.IN_PROGRESS)
+    original_positions = task_positions(auth_service, owner)
+    original_board = client.get(BOARD, headers=headers).json()
+
+    with fail_after_task_flush(auth_service):
+        failed = client.patch(
+            f"{TASKS}/{moving}/move",
+            headers=headers,
+            json={
+                "mode": "position",
+                "status": "in_progress",
+                "before_task_id": str(before),
+            },
+        )
+
+    assert failed.status_code == 503
+    assert failed.json()["code"] == "board_unavailable"
+    assert task_positions(auth_service, owner) == original_positions
+    assert client.get(BOARD, headers=headers).json() == original_board
+
+
+def test_simultaneous_creation_with_the_same_key_returns_the_same_task(
+    auth_service: AuthService,
+) -> None:
+    owner, first = account(auth_service)
+    second = session_headers(auth_service, owner)
+    application = create_app(auth=auth_service)
+    barrier = Barrier(2, timeout=10)
+
+    def create(headers: dict[str, str]) -> tuple[int, str]:
+        with TestClient(application, base_url=ORIGIN) as browser:
+            barrier.wait()
+            response = browser.post(
+                TASKS,
+                headers=headers | {"Idempotency-Key": "misma-alta"},
+                json={"title": "Enviar informe"},
+            )
+        return response.status_code, response.json()["id"]
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = sorted(executor.map(create, [first, second]))
+    task_id = results[0][1]
+    assert results == [(200, task_id), (201, task_id)]
+    assert task_positions(auth_service, owner) == [
+        (UUID(task_id), TaskStatus.PENDING, 0)
+    ]
+
+
+def test_last_committed_edit_wins_and_edit_after_delete_is_rejected(
+    auth_service: AuthService,
+) -> None:
+    owner, first = account(auth_service)
+    second = session_headers(auth_service, owner)
+    _, task_id, _ = seed_tasks(auth_service, owner, TaskStatus.IN_PROGRESS)
+    path = f"{TASKS}/{task_id}"
+    application = create_app(auth=auth_service)
+    first_flushed = Event()
+    second_at_lock = Event()
+    release_commit = Event()
+
+    def wait_before_commit(session: Session, _context: object) -> None:
+        if any(
+            isinstance(row, Task) and row.title == "Primera" for row in session.dirty
+        ):
+            first_flushed.set()
+            assert release_commit.wait(timeout=10)
+
+    def observe_second_lock(state: ORMExecuteState) -> None:
+        if first_flushed.is_set() and str(state.statement).endswith("FOR UPDATE"):
+            second_at_lock.set()
+
+    event.listen(auth_service.db, "after_flush", wait_before_commit)
+    event.listen(auth_service.db, "do_orm_execute", observe_second_lock)
+    try:
+        with (
+            TestClient(application, base_url=ORIGIN) as first_browser,
+            TestClient(application, base_url=ORIGIN) as second_browser,
+            ThreadPoolExecutor(max_workers=2) as executor,
+        ):
+            first_edit = executor.submit(
+                first_browser.put, path, headers=first, json={"title": "Primera"}
+            )
+            try:
+                assert first_flushed.wait(timeout=10)
+                assert (
+                    second_browser.get(path, headers=second).json()["title"]
+                    == "Tarea 1"
+                )
+                second_edit = executor.submit(
+                    second_browser.put, path, headers=second, json={"title": "Segunda"}
+                )
+                assert second_at_lock.wait(timeout=10)
+            finally:
+                release_commit.set()
+            assert first_edit.result(timeout=10).status_code == 200
+            assert second_edit.result(timeout=10).status_code == 200
+            for browser, headers in ((first_browser, first), (second_browser, second)):
+                assert browser.get(path, headers=headers).json()["title"] == "Segunda"
+                assert browser.get(BOARD, headers=headers).json()["columns"][1][
+                    "tasks"
+                ][1] == {"id": str(task_id), "title": "Segunda"}
+
+            assert first_browser.delete(path, headers=first).status_code == 200
+            stale = second_browser.put(path, headers=second, json={"title": "Obsoleta"})
+            assert stale.status_code == 404
+            assert stale.json()["code"] == "task_unavailable"
+            assert all(row[0] != task_id for row in task_positions(auth_service, owner))
+    finally:
+        event.remove(auth_service.db, "do_orm_execute", observe_second_lock)
+        event.remove(auth_service.db, "after_flush", wait_before_commit)
 
 
 @pytest.mark.parametrize("status", list(TaskStatus))

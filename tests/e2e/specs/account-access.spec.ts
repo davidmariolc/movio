@@ -153,6 +153,158 @@ const login = async (page: Page, email: string, currentPassword = password) => {
   await page.getByRole("button", { name: "Iniciar sesión" }).click();
 };
 
+const createTask = async (page: Page, title: string) => {
+  await page.getByRole("button", { name: "Nueva tarea" }).click();
+  const dialog = page.getByRole("dialog", { name: "Nueva tarea" });
+  await dialog.getByLabel("Título").fill(title);
+  await dialog.getByRole("button", { name: "Guardar tarea" }).click();
+  await expect(dialog).toBeHidden();
+};
+
+const editTask = async (page: Page, title: string) => {
+  await page.getByRole("button", { name: title, exact: true }).click();
+  await page.getByRole("button", { name: "Editar tarea" }).click();
+  return page.getByRole("dialog", { name: "Editar tarea" });
+};
+
+test("reconecta con el borrador abierto y recupera un alta cuya respuesta se perdió", async ({
+  context, page, request,
+}) => {
+  test.skip(!mailpitUrl, "Define MOVIO_MAILPIT_URL para incluir el flujo de tablero.");
+  const email = await verifiedAccount(page, request);
+  await login(page, email);
+  await createTask(page, "Tarea guardada");
+
+  const tasksPath = "/api/v1/tasks";
+  const boardPath = "/api/v1/board";
+  const pending = page.locator('[data-column-status="pending"]');
+  const keys: (string | undefined)[] = [];
+  page.on("request", (sent) => {
+    if (sent.method() === "POST" && sent.url().endsWith(tasksPath)) {
+      keys.push(sent.headers()["idempotency-key"]);
+    }
+  });
+  await page.getByRole("button", { name: "Nueva tarea" }).click();
+  const dialog = page.getByRole("dialog", { name: "Nueva tarea" });
+  const title = dialog.getByLabel("Título");
+  const description = dialog.getByLabel("Descripción (opcional)");
+  const save = dialog.getByRole("button", { name: "Guardar tarea" });
+  await title.fill("Borrador conservado");
+  await description.fill("Descripción conservada");
+
+  await context.setOffline(true);
+  await expect(dialog.getByRole("alert")).toContainText("Estás sin conexión");
+  await expect(pending.locator("[data-task-title]")).toHaveText(["Tarea guardada"]);
+  await expect(save).toBeDisabled();
+  await title.press("Enter");
+  expect(keys).toHaveLength(0);
+  const reconnected = page.waitForResponse((response) => response.url().endsWith(boardPath));
+  await context.setOffline(false);
+  expect((await reconnected).ok()).toBe(true);
+  await expect(save).toBeEnabled();
+  await expect(title).toHaveValue("Borrador conservado");
+  await expect(description).toHaveValue("Descripción conservada");
+
+  let committedId: string | undefined;
+  await page.route(`**${tasksPath}`, async (route) => {
+    const committed = await route.fetch();
+    expect(committed.status()).toBe(201);
+    const result: { id: string } = await committed.json();
+    committedId = result.id;
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await save.click();
+  await expect(dialog.getByRole("alert")).toContainText("No pudimos confirmar el guardado");
+  await expect(page.getByText("Tarea creada.", { exact: true })).toHaveCount(0);
+  await expect(title).toHaveValue("Borrador conservado");
+  await expect(description).toHaveValue("Descripción conservada");
+  expect(committedId).toBeTruthy();
+
+  await context.setOffline(true);
+  await expect(save).toBeDisabled();
+  await context.setOffline(false);
+  await expect(pending.locator("[data-task-title]")).toHaveText(["Tarea guardada", "Borrador conservado"]);
+  expect(keys).toHaveLength(1);
+  await expect(page.getByText("Tarea creada.", { exact: true })).toHaveCount(0);
+  const replayed = page.waitForResponse((response) => response.url().endsWith(tasksPath));
+  await save.click();
+  const replayResponse = await replayed;
+  expect(replayResponse.status()).toBe(200);
+  expect((await replayResponse.json()).id).toBe(committedId);
+  expect(keys[0]).toBeTruthy();
+  expect(keys).toEqual([keys[0], keys[0]]);
+  await expect(dialog).toBeHidden();
+  await expect(page.getByText("Tarea creada.")).toBeVisible();
+  await expect(pending.getByText("2 tareas", { exact: true })).toBeVisible();
+  await expect(pending.getByRole("button", { name: "Borrador conservado", exact: true })).toHaveCount(1);
+});
+
+test("recupera movimientos y ediciones desactualizados desde dos sesiones", async ({
+  baseURL, browser, page, request,
+}) => {
+  test.skip(!mailpitUrl, "Define MOVIO_MAILPIT_URL para incluir el flujo de tablero.");
+  const email = await verifiedAccount(page, request);
+  await login(page, email);
+  for (const title of ["Tarea inicial", "Referencia", "Tarea a mover"]) {
+    await createTask(page, title);
+  }
+
+  const anotherDevice = await browser.newContext({ baseURL });
+  try {
+    const other = await anotherDevice.newPage();
+    await login(other, email);
+    const firstEdit = await editTask(page, "Tarea inicial");
+    const secondEdit = await editTask(other, "Tarea inicial");
+    await firstEdit.getByLabel("Título").fill("Primera edición");
+    await secondEdit.getByLabel("Título").fill("Última edición");
+    await firstEdit.getByRole("button", { name: "Guardar tarea" }).click();
+    await expect(page.getByText("Cambios guardados.")).toBeVisible();
+    await secondEdit.getByRole("button", { name: "Guardar tarea" }).click();
+    await expect(other.getByText("Cambios guardados.")).toBeVisible();
+    const pending = page.getByRole("region", { name: "Pendiente" });
+    const pendingTitles = pending.locator("[data-task-title]");
+    await page.reload();
+    await expect(pendingTitles).toHaveText(["Última edición", "Referencia", "Tarea a mover"]);
+
+    await other.getByRole("combobox", { name: "Estado de Referencia" }).selectOption("completed");
+    await expect(other.getByText("Movimiento guardado.")).toBeVisible();
+    const conflict = savedMovement(page);
+    const up = page.getByRole("button", { name: "Subir Tarea a mover" });
+    await up.focus();
+    await page.keyboard.press("Enter");
+    expect((await conflict).status()).toBe(409);
+    await expect(page.getByRole("alert")).toContainText("La posición ya no está disponible");
+    await expect(pendingTitles).toHaveText(["Última edición", "Referencia", "Tarea a mover"]);
+    await expect(pending.getByText("3 tareas", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Actualizar tablero" }).click();
+    await expect(pendingTitles).toHaveText(["Última edición", "Tarea a mover"]);
+    await expect(page.getByRole("region", { name: "Finalizada" }).getByRole("button", { name: "Referencia", exact: true })).toBeVisible();
+    await up.click();
+    await expect(page.getByText("Movimiento guardado.")).toBeVisible();
+    await page.reload();
+    await expect(pendingTitles).toHaveText(["Tarea a mover", "Última edición"]);
+
+    const stale = await editTask(page, "Última edición");
+    await stale.getByLabel("Título").fill("Edición posterior al borrado");
+    await other.getByRole("button", { name: "Última edición", exact: true }).click();
+    await other.getByRole("button", { name: "Eliminar tarea" }).click();
+    await other.getByRole("button", { name: "Confirmar eliminación" }).click();
+    await expect(other.getByText("Tarea eliminada.")).toBeVisible();
+    const missing = page.waitForResponse((response) => response.request().method() === "PUT");
+    await stale.getByRole("button", { name: "Guardar tarea" }).click();
+    expect((await missing).status()).toBe(404);
+    await expect(stale.getByRole("alert")).toContainText("Esta tarea ya no está disponible");
+    await expect(stale.getByLabel("Título")).toHaveValue("Edición posterior al borrado");
+    await stale.getByRole("button", { name: "Actualizar tablero" }).click();
+    await expect(stale).toBeHidden();
+    await expect(page.getByRole("button", { name: "Nueva tarea" })).toBeFocused();
+    await expect(pendingTitles).toHaveText(["Tarea a mover"]);
+    await expect(pending.getByText("1 tarea", { exact: true })).toBeVisible();
+  } finally {
+    await anotherDevice.close();
+  }
+});
+
 test("gestiona tareas privadas, conserva su orden y confirma el borrado", async ({
   page, request,
 }) => {

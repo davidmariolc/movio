@@ -1,6 +1,10 @@
 import * as z from "zod";
 
-import { authRequest, readRequestError } from "../auth/auth-api";
+import {
+  AuthRequestError,
+  authRequest,
+  readRequestError,
+} from "../auth/auth-api";
 
 export const taskStatuses = ["pending", "in_progress", "completed"] as const;
 const taskStatus = z.enum(taskStatuses);
@@ -105,9 +109,15 @@ export const writeBoard = async (change: BoardChange, signal: AbortSignal) => {
 
 export const boardQueryKey = ["board"] as const;
 
+export const isBoardError = (error: unknown, status: number, code: string) =>
+  error instanceof AuthRequestError &&
+  error.status === status &&
+  error.code === code;
+
 export const boardReadOptions = {
   gcTime: 0,
   refetchOnReconnect: false,
   refetchOnWindowFocus: false,
   retry: false,
+  staleTime: Number.POSITIVE_INFINITY,
 } as const;

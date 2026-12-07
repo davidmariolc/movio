@@ -9,6 +9,7 @@ import { isUnauthorized, requestErrorMessage } from "../auth/auth-api";
 import { boardQueryKey, boardReadOptions, getTaskDetail } from "./board-api";
 import type { BoardChange, TaskCard } from "./board-api";
 import { statusLabel } from "./board-columns";
+import { offlineMessage } from "./board-connection";
 import { TaskForm } from "./task-form";
 
 const overlay = "fixed inset-0 z-40 bg-stone-950/45";
@@ -17,11 +18,13 @@ const panel =
 const titleStyle = "text-xl font-semibold wrap-break-word tracking-tight";
 
 const DeleteTask = ({
+  online,
   onCancel,
   onSave,
   pending,
   task,
 }: {
+  online: boolean;
   onCancel: () => void;
   onSave: (change: BoardChange) => Promise<void>;
   pending: boolean;
@@ -34,6 +37,9 @@ const DeleteTask = ({
   }, []);
 
   const confirm = async () => {
+    if (!navigator.onLine) {
+      return;
+    }
     setFailure("");
     try {
       await onSave({ taskId: task.id, type: "delete" });
@@ -50,6 +56,7 @@ const DeleteTask = ({
         deshacer.
       </Dialog.Description>
       {failure ? <Alert variant="destructive">{failure}</Alert> : null}
+      {pending ? <output className="sr-only">Eliminando tarea…</output> : null}
       <div className="flex flex-wrap justify-end gap-2">
         <Button
           disabled={pending}
@@ -61,7 +68,7 @@ const DeleteTask = ({
           Cancelar
         </Button>
         <Button
-          disabled={pending}
+          disabled={!online || pending}
           onClick={() => {
             void confirm();
           }}
@@ -77,8 +84,10 @@ const DeleteTask = ({
 
 const TaskDetails = ({
   deleting,
+  online,
   onClose,
   onDeleteChange,
+  onRefreshAfterUnavailable,
   onSave,
   onUnauthorized,
   pending,
@@ -86,8 +95,10 @@ const TaskDetails = ({
   task,
 }: {
   deleting: boolean;
+  online: boolean;
   onClose: () => void;
   onDeleteChange: (deleting: boolean) => void;
+  onRefreshAfterUnavailable: () => Promise<boolean>;
   onSave: (change: BoardChange) => Promise<void>;
   onUnauthorized: () => void;
   pending: boolean;
@@ -100,6 +111,7 @@ const TaskDetails = ({
   const returningToDetail = useRef<"edit" | "delete" | null>(null);
   const detail = useQuery({
     ...boardReadOptions,
+    enabled: online,
     queryFn: ({ signal }) => getTaskDetail(task.id, signal),
     queryKey: [...boardQueryKey, scope, "detail", task.id],
   });
@@ -128,6 +140,7 @@ const TaskDetails = ({
   if (deleting) {
     return (
       <DeleteTask
+        online={online}
         onCancel={() => onDeleteChange(false)}
         onSave={onSave}
         pending={pending}
@@ -140,10 +153,12 @@ const TaskDetails = ({
       <>
         <Dialog.Title className={titleStyle}>Editar tarea</Dialog.Title>
         <TaskForm
+          online={online}
           onCancel={() => {
             returningToDetail.current = "edit";
             setEditing(false);
           }}
+          onRefreshAfterUnavailable={onRefreshAfterUnavailable}
           onSave={onSave}
           task={detail.data}
         />
@@ -156,9 +171,7 @@ const TaskDetails = ({
       <Dialog.Title className={titleStyle}>
         {detail.data?.title ?? task.title}
       </Dialog.Title>
-      {detail.isPending && !detail.isError ? (
-        <output>Cargando tarea…</output>
-      ) : null}
+      {detail.isFetching ? <output>Cargando tarea…</output> : null}
       {detail.isError ? (
         <div className="grid gap-2">
           <Alert variant="destructive">
@@ -166,8 +179,11 @@ const TaskDetails = ({
           </Alert>
           <Button
             className="justify-self-start"
+            disabled={!online || detail.isFetching}
             onClick={() => {
-              void detail.refetch();
+              if (navigator.onLine) {
+                void detail.refetch();
+              }
             }}
             type="button"
             variant="outline"
@@ -201,6 +217,7 @@ const TaskDetails = ({
         {detail.data && !detail.isError ? (
           <>
             <Button
+              disabled={!online}
               onClick={() => {
                 returningToDetail.current = "delete";
                 onDeleteChange(true);
@@ -226,7 +243,9 @@ const TaskDetails = ({
 };
 
 export const TaskDialog = ({
+  online,
   onClose,
+  onRefreshAfterUnavailable,
   onSave,
   onUnauthorized,
   pending,
@@ -234,7 +253,9 @@ export const TaskDialog = ({
   scope,
   task,
 }: {
+  online: boolean;
   onClose: () => void;
+  onRefreshAfterUnavailable: () => Promise<boolean>;
   onSave: (change: BoardChange) => Promise<void>;
   onUnauthorized: () => void;
   pending: boolean;
@@ -243,10 +264,12 @@ export const TaskDialog = ({
   task?: TaskCard;
 }) => {
   const [deleting, setDeleting] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const busy = pending || refreshing;
   return (
     <Dialog.Root
       onOpenChange={(open) => {
-        if (!open && !pending && !deleting) {
+        if (!open && !busy && !deleting) {
           onClose();
         }
       }}
@@ -263,25 +286,33 @@ export const TaskDialog = ({
             restoreFocus();
           }}
           onEscapeKeyDown={(event) => {
-            if (pending || deleting) {
+            if (busy || deleting) {
               event.preventDefault();
-              if (!pending) {
+              if (!busy) {
                 setDeleting(false);
               }
             }
           }}
           onInteractOutside={(event) => {
-            if (pending || deleting) {
+            if (busy || deleting) {
               event.preventDefault();
             }
           }}
           role={deleting ? "alertdialog" : "dialog"}
         >
+          {online ? null : <Alert>{offlineMessage}</Alert>}
           {task ? (
             <TaskDetails
               deleting={deleting}
+              online={online}
               onClose={onClose}
               onDeleteChange={setDeleting}
+              onRefreshAfterUnavailable={() => {
+                setRefreshing(true);
+                return onRefreshAfterUnavailable().finally(() => {
+                  setRefreshing(false);
+                });
+              }}
               onSave={onSave}
               onUnauthorized={onUnauthorized}
               pending={pending}
@@ -291,7 +322,7 @@ export const TaskDialog = ({
           ) : (
             <>
               <Dialog.Title className={titleStyle}>Nueva tarea</Dialog.Title>
-              <TaskForm onCancel={onClose} onSave={onSave} />
+              <TaskForm online={online} onCancel={onClose} onSave={onSave} />
             </>
           )}
         </Dialog.Content>

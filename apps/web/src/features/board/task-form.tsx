@@ -14,6 +14,7 @@ import {
 import { Input } from "@/components/ui/input";
 
 import { AuthRequestError, requestErrorMessage } from "../auth/auth-api";
+import { isBoardError } from "./board-api";
 import type { BoardChange, TaskDetail } from "./board-api";
 
 const edgeSpace = /^\p{White_Space}+|\p{White_Space}+$/gu;
@@ -43,12 +44,74 @@ const taskFields = z.object({
 
 type TaskFields = z.infer<typeof taskFields>;
 
-export const TaskForm = ({
+const TaskFormActions = ({
+  online,
   onCancel,
+  onRefresh,
+  submitting,
+}: {
+  online: boolean;
+  onCancel: () => void;
+  onRefresh?: () => Promise<boolean>;
+  submitting: boolean;
+}) => {
+  const [refresh, setRefresh] = useState<"idle" | "pending" | "failed">("idle");
+  const refreshing = refresh === "pending";
+  return (
+    <>
+      {refresh === "failed" ? (
+        <Alert variant="destructive">
+          No pudimos actualizar el tablero. Inténtalo de nuevo.
+        </Alert>
+      ) : null}
+      <div className="flex flex-wrap justify-end gap-2">
+        <Button
+          disabled={submitting || refreshing}
+          onClick={onCancel}
+          type="button"
+          variant="outline"
+        >
+          Cancelar
+        </Button>
+        {onRefresh ? (
+          <Button
+            disabled={!online || refreshing}
+            onClick={async () => {
+              setRefresh("pending");
+              if (!(await onRefresh())) {
+                setRefresh("failed");
+              }
+            }}
+            type="button"
+          >
+            Actualizar tablero
+          </Button>
+        ) : (
+          <Button disabled={!online || submitting} type="submit">
+            {submitting ? "Guardando…" : "Guardar tarea"}
+          </Button>
+        )}
+        {refreshing ? (
+          <output className="sr-only">Actualizando tablero…</output>
+        ) : null}
+        {submitting ? (
+          <output className="sr-only">Guardando tarea…</output>
+        ) : null}
+      </div>
+    </>
+  );
+};
+
+export const TaskForm = ({
+  online,
+  onCancel,
+  onRefreshAfterUnavailable,
   onSave,
   task,
 }: {
+  online: boolean;
   onCancel: () => void;
+  onRefreshAfterUnavailable?: () => Promise<boolean>;
   onSave: (change: BoardChange) => Promise<void>;
   task?: TaskDetail;
 }) => {
@@ -66,14 +129,17 @@ export const TaskForm = ({
     },
     resolver: zodResolver(taskFields),
   });
-  const [failure, setFailure] = useState("");
+  const [failure, setFailure] = useState<unknown>(null);
+  const refreshUnavailableTask = isBoardError(failure, 404, "task_unavailable")
+    ? onRefreshAfterUnavailable
+    : undefined;
   const creationKeys = useRef(new Map<string, string>());
   useLayoutEffect(() => {
     setFocus("title");
   }, [setFocus]);
 
   const submit = async (values: TaskFields) => {
-    setFailure("");
+    setFailure(null);
     const data = {
       description: values.description || null,
       title: values.title,
@@ -106,7 +172,7 @@ export const TaskForm = ({
           return;
         }
       }
-      setFailure(requestErrorMessage(error));
+      setFailure(error);
     }
   };
 
@@ -115,6 +181,10 @@ export const TaskForm = ({
       className="grid gap-5"
       noValidate
       onSubmit={(event) => {
+        if (!navigator.onLine || refreshUnavailableTask || isSubmitting) {
+          event.preventDefault();
+          return;
+        }
         void handleSubmit(submit)(event);
       }}
     >
@@ -157,23 +227,15 @@ export const TaskForm = ({
           ) : null}
         </Field>
       </FieldGroup>
-      {failure ? <Alert variant="destructive">{failure}</Alert> : null}
-      <div className="flex flex-wrap justify-end gap-2">
-        <Button
-          disabled={isSubmitting}
-          onClick={onCancel}
-          type="button"
-          variant="outline"
-        >
-          Cancelar
-        </Button>
-        <Button disabled={isSubmitting} type="submit">
-          {isSubmitting ? "Guardando…" : "Guardar tarea"}
-        </Button>
-        {isSubmitting ? (
-          <output className="sr-only">Guardando tarea…</output>
-        ) : null}
-      </div>
+      {failure ? (
+        <Alert variant="destructive">{requestErrorMessage(failure)}</Alert>
+      ) : null}
+      <TaskFormActions
+        online={online}
+        onCancel={onCancel}
+        onRefresh={refreshUnavailableTask}
+        submitting={isSubmitting}
+      />
     </form>
   );
 };

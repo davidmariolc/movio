@@ -38,6 +38,7 @@ const statusColor: Record<TaskStatus, string> = {
 };
 
 interface BoardActions {
+  detailDisabled: boolean;
   movementDisabled: boolean;
   onMove: (move: TaskMove, trigger?: HTMLElement) => void;
   onOpen: (task: TaskCard, trigger: HTMLButtonElement) => void;
@@ -84,6 +85,7 @@ const dragPlacement = (
 const TaskListItem = ({
   beforeDown,
   beforeUp,
+  detailDisabled,
   insertBefore,
   movementDisabled,
   onMove,
@@ -130,6 +132,7 @@ const TaskListItem = ({
           <button
             className="min-w-0 flex-1 rounded-lg px-2 py-2.5 text-left text-sm leading-relaxed font-medium wrap-break-word hover:bg-muted/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
             data-task-title=""
+            disabled={detailDisabled}
             onClick={(event) => onOpen(task, event.currentTarget)}
             type="button"
           >
@@ -304,7 +307,8 @@ export const BoardColumns = ({
   containerRef: RefObject<HTMLDivElement | null>;
 }) => {
   const [preview, setPreview] = useState<DragMove>();
-  const previewBoard = preview && moveTask(board, preview);
+  const previewBoard =
+    preview && !actions.movementDisabled ? moveTask(board, preview) : undefined;
 
   const updatePreview = (operation: DragMoveEvent["operation"]) => {
     const next = dragPlacement(containerRef.current, operation);
@@ -322,7 +326,9 @@ export const BoardColumns = ({
       onDragEnd={({ canceled, operation }) => {
         setPreview(undefined);
         const move =
-          !canceled && dragPlacement(containerRef.current, operation);
+          !canceled &&
+          !actions.movementDisabled &&
+          dragPlacement(containerRef.current, operation);
         if (move) {
           actions.onMove(move);
         }

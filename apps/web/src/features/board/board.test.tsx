@@ -1,5 +1,10 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
+import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -32,6 +37,12 @@ const third: TaskDetail = {
   status: "pending",
   title: "Preparar el resumen",
 };
+const fourth: TaskDetail = {
+  description: null,
+  id: "65b4d9fd-694c-4e8e-98c8-8ebdea5d615d",
+  status: "pending",
+  title: "Preparar la reunión",
+};
 
 const board = (tasks: TaskDetail[] = []) => ({
   columns: ["pending", "in_progress", "completed"].map((status) => ({
@@ -43,8 +54,8 @@ const board = (tasks: TaskDetail[] = []) => ({
 });
 
 const noContent = () => new Response(null, { status: 204 });
-const failure = (status: number, message: string) =>
-  Response.json({ code: "test_error", message }, { status });
+const failure = (status: number, message: string, code = "test_error") =>
+  Response.json({ code, message }, { status });
 
 const renderBoard = (fetch: typeof globalThis.fetch) => {
   vi.stubGlobal("fetch", fetch);
@@ -68,10 +79,16 @@ const openTask = async (task: TaskCard) => {
 const fill = (label: string | RegExp, value: string) => {
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
 };
+const setNetwork = (online: boolean) => {
+  vi.spyOn(navigator, "onLine", "get").mockReturnValue(online);
+  fireEvent(window, new Event(online ? "online" : "offline"));
+};
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  onlineManager.setOnline(true);
 });
 
 test("presenta tres columnas vacías con orientación y contadores en cero", async () => {
@@ -161,7 +178,7 @@ test("valida límites, conserva el borrador y solo añade la tarjeta al confirma
   fill("Título", `\u0085${title}\u3000`);
   fill(/Descripción/u, description);
   submit();
-  await screen.findByText(/No pudimos conectar/u);
+  await screen.findByText(/No pudimos confirmar el guardado/u);
   expect((titleField as HTMLInputElement).value).toBe(`\u0085${title}\u3000`);
   expect(screen.queryByText("Tarea creada.")).toBeNull();
   submit();
@@ -471,4 +488,344 @@ test("un 401 del movimiento retira el tablero privado", async () => {
   await screen.findByRole("heading", { name: "Iniciar sesión" });
   expect(screen.queryByRole("combobox")).toBeNull();
   expect(client.getQueriesData({ queryKey: boardQueryKey })).toEqual([]);
+});
+
+test.each(["alta", "edición"])(
+  "conserva el borrador de %s al desconectar y actualiza el tablero al reconectar",
+  async (mode) => {
+    let reads = 0;
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementation((path) => {
+        if (path === "/api/v1/board") {
+          reads += 1;
+          return Promise.resolve(
+            Response.json(board(reads === 1 ? [first] : [first, third]))
+          );
+        }
+        if (path === `/api/v1/tasks/${first.id}`) {
+          return Promise.resolve(Response.json(first));
+        }
+        return Promise.resolve(noContent());
+      });
+    renderBoard(fetch);
+    const pending = await screen.findByRole("region", { name: "Pendiente" });
+    if (mode === "alta") {
+      fireEvent.click(screen.getByRole("button", { name: "Nueva tarea" }));
+    } else {
+      await openTask(first);
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Editar tarea" })
+      );
+    }
+
+    fill("Título", "Borrador local");
+    fill(/Descripción/u, "Descripción local");
+    setNetwork(false);
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByRole("alert").textContent).toMatch(/sin conexión/u);
+    expect(within(pending).getByText("1")).toBeTruthy();
+    expect(
+      dialog.getByRole<HTMLButtonElement>("button", { name: "Guardar tarea" })
+        .disabled
+    ).toBe(true);
+    const form = dialog.getByLabelText("Título").closest("form");
+    if (!form) {
+      throw new Error("Se esperaba un formulario abierto.");
+    }
+    fireEvent.submit(form);
+    fill("Título", "Borrador editado sin conexión");
+    setNetwork(true);
+
+    await within(pending).findByText("2");
+    expect(dialog.getByLabelText<HTMLInputElement>("Título").value).toBe(
+      "Borrador editado sin conexión"
+    );
+    expect(
+      dialog.getByLabelText<HTMLTextAreaElement>(/Descripción/u).value
+    ).toBe("Descripción local");
+    expect(
+      dialog.getByRole<HTMLButtonElement>("button", { name: "Guardar tarea" })
+        .disabled
+    ).toBe(false);
+    expect(
+      fetch.mock.calls.filter(
+        ([, options]) =>
+          ["POST", "PUT"].some((method) => method === options?.method) &&
+          String(options?.body).includes("Borrador")
+      )
+    ).toHaveLength(0);
+    expect(screen.queryByText("Tarea creada.")).toBeNull();
+    expect(screen.queryByText("Cambios guardados.")).toBeNull();
+  }
+);
+
+test("bloquea acciones de red durante la desconexión y descarta un movimiento sin respuesta", async () => {
+  renderBoard((path, options) => {
+    if (path === "/api/v1/board") {
+      return Promise.resolve(Response.json(board([first, third])));
+    }
+    if (path === `/api/v1/tasks/${first.id}/move`) {
+      return vi
+        .waitUntil(() => options?.signal?.aborted)
+        .then(() => {
+          options?.signal?.throwIfAborted();
+          return Response.json(board([first, third]));
+        });
+    }
+    return Promise.resolve(noContent());
+  });
+  const selector = await screen.findByRole("combobox", {
+    name: `Estado de ${first.title}`,
+  });
+  fireEvent.change(selector, { target: { value: "completed" } });
+  await screen.findByText("Guardando movimiento…");
+  setNetwork(false);
+  await screen.findByText(/No pudimos confirmar el guardado/u);
+  const pending = within(screen.getByRole("region", { name: "Pendiente" }));
+  expect(pending.getByText("2")).toBeTruthy();
+  expect(
+    pending.getByRole<HTMLSelectElement>("combobox", {
+      name: `Estado de ${first.title}`,
+    }).disabled
+  ).toBe(true);
+  expect(
+    pending.getByRole<HTMLButtonElement>("button", { name: first.title })
+      .disabled
+  ).toBe(true);
+  expect(
+    pending.getByRole<HTMLButtonElement>("button", {
+      name: `Subir ${third.title}`,
+    }).disabled
+  ).toBe(true);
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: "Cerrar sesión" })
+      .disabled
+  ).toBe(true);
+  expect(screen.queryByText("Movimiento guardado.")).toBeNull();
+});
+
+test("una lectura pendiente de reconexión no sustituye el tablero confirmado por un alta", async () => {
+  let releaseRead = false;
+  let returnedStaleRead = false;
+  const staleRead = async () => {
+    await vi.waitUntil(() => releaseRead);
+    returnedStaleRead = true;
+    return Response.json(board([first]));
+  };
+  let reads = 0;
+  const client = renderBoard((path) => {
+    if (path === "/api/v1/board") {
+      reads += 1;
+      return reads === 1
+        ? Promise.resolve(Response.json(board([first])))
+        : staleRead();
+    }
+    if (path === "/api/v1/tasks") {
+      return Promise.resolve(
+        Response.json(
+          { board: board([first, third]), id: third.id },
+          { status: 201 }
+        )
+      );
+    }
+    return Promise.resolve(noContent());
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Nueva tarea" }));
+  fill("Título", third.title);
+  setNetwork(false);
+  setNetwork(true);
+  await waitFor(() => expect(reads).toBe(2));
+  submit();
+  await screen.findByText("Tarea creada.");
+  await act(async () => {
+    releaseRead = true;
+    await vi.waitUntil(() => returnedStaleRead);
+  });
+  expect(client.getQueriesData({ queryKey: boardQueryKey })[0]?.[1]).toEqual(
+    board([first, third])
+  );
+});
+
+test("reintenta con la misma clave tras recuperar el alta y permite otro duplicado intencional", async () => {
+  const duplicate = { ...fourth, title: third.title };
+  const keys: (string | null)[] = [];
+  renderBoard((path, options) => {
+    if (path === "/api/v1/board") {
+      return Promise.resolve(Response.json(board(keys.length ? [third] : [])));
+    }
+    if (path === "/api/v1/tasks") {
+      keys.push(new Headers(options?.headers).get("Idempotency-Key"));
+      if (keys.length === 1) {
+        return Promise.reject(new TypeError("Respuesta perdida"));
+      }
+      if (keys.length === 2) {
+        return Promise.resolve(
+          Response.json({ board: board([third]), id: third.id })
+        );
+      }
+      return Promise.resolve(
+        Response.json(
+          { board: board([third, duplicate]), id: duplicate.id },
+          { status: 201 }
+        )
+      );
+    }
+    return Promise.resolve(noContent());
+  });
+  const pending = within(
+    await screen.findByRole("region", { name: "Pendiente" })
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Nueva tarea" }));
+  fill("Título", third.title);
+  submit();
+  await screen.findByText(/No pudimos confirmar el guardado/u);
+  expect(screen.queryByText("Tarea creada.")).toBeNull();
+  setNetwork(false);
+  setNetwork(true);
+  await pending.findByText("1");
+  expect(keys).toHaveLength(1);
+  expect(screen.queryByText("Tarea creada.")).toBeNull();
+
+  submit();
+  await screen.findByText("Tarea creada.");
+  expect(pending.getAllByRole("button", { name: third.title })).toHaveLength(1);
+  expect(keys[0]).toBeTruthy();
+  expect(keys[1]).toBe(keys[0]);
+
+  fireEvent.click(screen.getByRole("button", { name: "Nueva tarea" }));
+  fill("Título", third.title);
+  submit();
+  await screen.findByText("Tarea creada.");
+  expect(keys[2]).toBeTruthy();
+  expect(keys[2]).not.toBe(keys[0]);
+  expect(pending.getAllByRole("button", { name: third.title })).toHaveLength(2);
+});
+
+test("ofrece actualizar tras el 409 y calcula otra referencia al repetir el movimiento", async () => {
+  const original = board([first, third, fourth]);
+  const changed = { ...third, status: "completed" as const };
+  let reads = 0;
+  const moves: (BodyInit | null | undefined)[] = [];
+  renderBoard((path, options) => {
+    if (path === "/api/v1/board") {
+      reads += 1;
+      return Promise.resolve(
+        Response.json(reads === 1 ? original : board([first, fourth, changed]))
+      );
+    }
+    if (path === `/api/v1/tasks/${fourth.id}/move`) {
+      moves.push(options?.body);
+      return Promise.resolve(
+        moves.length === 1
+          ? failure(
+              409,
+              "La posición ya no está disponible.",
+              "move_reference_unavailable"
+            )
+          : Response.json(board([fourth, first, changed]))
+      );
+    }
+    return Promise.resolve(noContent());
+  });
+  const up = () =>
+    screen.getByRole<HTMLButtonElement>("button", {
+      name: `Subir ${fourth.title}`,
+    });
+  fireEvent.click(
+    await screen.findByRole("button", { name: `Subir ${fourth.title}` })
+  );
+  const refresh = await screen.findByRole("button", {
+    name: "Actualizar tablero",
+  });
+  const pending = within(screen.getByRole("region", { name: "Pendiente" }));
+  expect(screen.getByRole("alert").textContent).toContain(
+    "La posición ya no está disponible."
+  );
+  expect(pending.getByText("3")).toBeTruthy();
+  expect(pending.getAllByRole("listitem")[2]?.textContent).toContain(
+    fourth.title
+  );
+  expect(up().disabled).toBe(false);
+  fireEvent.click(refresh);
+  await pending.findByText("2");
+  await waitFor(() => expect(up().disabled).toBe(false));
+  fireEvent.click(up());
+  await screen.findByText("Movimiento guardado.");
+  expect(pending.getAllByRole("listitem")[0]?.textContent).toContain(
+    fourth.title
+  );
+  expect(moves).toEqual(
+    [third.id, first.id].map((id) =>
+      JSON.stringify({
+        mode: "position",
+        status: "pending",
+        before_task_id: id,
+      })
+    )
+  );
+});
+
+test("mantiene el editor tras el 404 y lo cierra solo al actualizar el tablero", async () => {
+  let releaseRead = false;
+  const refreshedBoard = async () => {
+    await vi.waitUntil(() => releaseRead);
+    return Response.json(board());
+  };
+  let reads = 0;
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockImplementation((path, options) => {
+      if (path === "/api/v1/board") {
+        reads += 1;
+        return reads === 1
+          ? Promise.resolve(Response.json(board([first])))
+          : refreshedBoard();
+      }
+      if (path === `/api/v1/tasks/${first.id}`) {
+        return Promise.resolve(
+          options?.method === "PUT"
+            ? failure(
+                404,
+                "Esta tarea ya no está disponible.",
+                "task_unavailable"
+              )
+            : Response.json(first)
+        );
+      }
+      return Promise.resolve(noContent());
+    });
+  renderBoard(fetch);
+  await openTask(first);
+  fireEvent.click(await screen.findByRole("button", { name: "Editar tarea" }));
+  fill("Título", "Edición desactualizada");
+  submit();
+  const dialog = within(screen.getByRole("dialog"));
+  const alert = await dialog.findByRole("alert");
+  expect(alert.textContent).toContain("Esta tarea ya no está disponible.");
+  const refresh = dialog.getByRole("button", { name: "Actualizar tablero" });
+  expect(dialog.queryByRole("button", { name: "Guardar tarea" })).toBeNull();
+  fireEvent.click(refresh);
+  expect(dialog.getByLabelText<HTMLInputElement>("Título").value).toBe(
+    "Edición desactualizada"
+  );
+  await waitFor(() => expect(reads).toBe(2));
+  setNetwork(false);
+  await dialog.findByText(/No pudimos actualizar el tablero/u);
+  expect(dialog.getByLabelText<HTMLInputElement>("Título").value).toBe(
+    "Edición desactualizada"
+  );
+  setNetwork(true);
+  await waitFor(() => expect(reads).toBe(3));
+  releaseRead = true;
+  fireEvent.click(refresh);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const pending = within(screen.getByRole("region", { name: "Pendiente" }));
+  expect(pending.getByText("0")).toBeTruthy();
+  expect(
+    fetch.mock.calls.filter(([, options]) => options?.method === "PUT")
+  ).toHaveLength(1);
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Nueva tarea" })
+  );
 });

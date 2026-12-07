@@ -1,18 +1,27 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
-import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 
-import { isUnauthorized, requestErrorMessage } from "../auth/auth-api";
+import { AuthRequestError, isUnauthorized } from "../auth/auth-api";
 import {
   boardQueryKey,
   boardReadOptions,
   getBoard,
+  isBoardError,
   writeBoard,
 } from "./board-api";
 import type { Board, BoardChange, TaskCard, TaskMove } from "./board-api";
 import { BoardColumns } from "./board-columns";
+import { offlineMessage, useBoardOnline } from "./board-connection";
+import { BoardFeedback } from "./board-feedback";
 import { moveTask } from "./board-order";
 import { TaskDialog } from "./task-dialog";
 
@@ -22,6 +31,12 @@ const successMessage: Record<BoardChange["type"], string> = {
   edit: "Cambios guardados.",
   move: "Movimiento guardado.",
 };
+
+const unconfirmedWrite = new AuthRequestError(0, {
+  code: "write_unconfirmed",
+  message: "No pudimos confirmar el guardado. Puedes intentarlo de nuevo.",
+});
+const writeTimeoutMs = 15_000;
 
 export const BoardPage = ({
   logoutError,
@@ -36,13 +51,17 @@ export const BoardPage = ({
 }) => {
   const scope = useId();
   const queryClient = useQueryClient();
-  const tasksKey = [...boardQueryKey, scope, "columns"];
+  const online = useBoardOnline();
+  const tasksKey = useMemo(() => [...boardQueryKey, scope, "columns"], [scope]);
   const board = useQuery({
     ...boardReadOptions,
+    enabled: online,
     queryFn: ({ signal }) => getBoard(signal),
     queryKey: tasksKey,
   });
+  const { refetch: refetchBoard } = board;
   const currentWrite = useRef<AbortController | null>(null);
+  const refreshOnReconnect = useRef(false);
   const createButton = useRef<HTMLButtonElement>(null);
   const columnsContainer = useRef<HTMLDivElement>(null);
   const previousFocus = useRef<HTMLButtonElement | null>(null);
@@ -55,8 +74,13 @@ export const BoardPage = ({
   const [notice, setNotice] = useState("");
   const [pending, setPending] = useState(false);
   const [provisionalBoard, setProvisionalBoard] = useState<Board>();
-  const [moveError, setMoveError] = useState("");
+  const [moveError, setMoveError] = useState<unknown>(null);
   const unauthorized = isUnauthorized(board.error);
+  const moveConflict = isBoardError(
+    moveError,
+    409,
+    "move_reference_unavailable"
+  );
   const visibleBoard = provisionalBoard ?? board.data;
 
   useLayoutEffect(() => {
@@ -95,13 +119,49 @@ export const BoardPage = ({
     }
   }, [onUnauthorized, unauthorized]);
 
+  useEffect(() => {
+    if (!online) {
+      refreshOnReconnect.current = true;
+      currentWrite.current?.abort(unconfirmedWrite);
+      void queryClient.cancelQueries({ queryKey: tasksKey });
+      return;
+    }
+    if (!pending && refreshOnReconnect.current) {
+      refreshOnReconnect.current = false;
+      void refetchBoard({ cancelRefetch: false });
+    }
+  }, [online, pending, queryClient, refetchBoard, tasksKey]);
+
+  const refreshBoard = async () => {
+    if (!navigator.onLine || currentWrite.current) {
+      return false;
+    }
+    const previousUpdateCount =
+      queryClient.getQueryState(tasksKey)?.dataUpdateCount;
+    const result = await refetchBoard({ cancelRefetch: false });
+    const updateCount = queryClient.getQueryState(tasksKey)?.dataUpdateCount;
+    return (
+      result.isSuccess &&
+      navigator.onLine &&
+      previousUpdateCount !== updateCount
+    );
+  };
+
   const save = async (change: BoardChange) => {
+    if (!navigator.onLine) {
+      throw new Error(offlineMessage);
+    }
     if (currentWrite.current) {
       return;
     }
     const controller = new AbortController();
     currentWrite.current = controller;
     setPending(true);
+    setNotice("");
+    const deadline = window.setTimeout(
+      () => controller.abort(unconfirmedWrite),
+      writeTimeoutMs
+    );
     const persist = async () => {
       await queryClient.cancelQueries({ queryKey: tasksKey });
       controller.signal.throwIfAborted();
@@ -128,24 +188,31 @@ export const BoardPage = ({
     await persist()
       .catch((error: unknown) => {
         if (controller.signal.aborted) {
+          if (controller.signal.reason === unconfirmedWrite) {
+            throw unconfirmedWrite;
+          }
           return;
         }
         if (isUnauthorized(error)) {
           onUnauthorized();
           return;
         }
-        throw error;
+        throw error instanceof AuthRequestError ? error : unconfirmedWrite;
       })
       .finally(() => {
+        window.clearTimeout(deadline);
         currentWrite.current = null;
-        if (!controller.signal.aborted) {
+        if (
+          !controller.signal.aborted ||
+          controller.signal.reason === unconfirmedWrite
+        ) {
           setPending(false);
         }
       });
   };
 
   const submitMove = async (move: TaskMove, trigger?: HTMLElement) => {
-    if (currentWrite.current || !board.data) {
+    if (!navigator.onLine || currentWrite.current || !board.data) {
       return;
     }
     const proposed = moveTask(board.data, move);
@@ -156,13 +223,13 @@ export const BoardPage = ({
     if (trigger && control && trigger === document.activeElement) {
       moveFocus.current = { control, taskId: move.taskId, trigger };
     }
-    setMoveError("");
+    setMoveError(null);
     setNotice("");
     setProvisionalBoard(proposed);
     try {
       await save({ ...move, type: "move" });
     } catch (error) {
-      setMoveError(requestErrorMessage(error));
+      setMoveError(error);
     }
     setProvisionalBoard(undefined);
   };
@@ -178,8 +245,12 @@ export const BoardPage = ({
             Movio
           </span>
           <Button
-            disabled={logoutPending}
-            onClick={onLogout}
+            disabled={!online || logoutPending}
+            onClick={() => {
+              if (navigator.onLine) {
+                onLogout();
+              }
+            }}
             size="sm"
             type="button"
             variant="ghost"
@@ -195,6 +266,7 @@ export const BoardPage = ({
           </h1>
           {board.data ? (
             <Button
+              disabled={pending}
               onClick={(event) => {
                 previousFocus.current = event.currentTarget;
                 setNotice("");
@@ -207,58 +279,43 @@ export const BoardPage = ({
             </Button>
           ) : null}
         </div>
-        {logoutError ? (
-          <Alert variant="destructive">
-            {requestErrorMessage(logoutError)}
-          </Alert>
-        ) : null}
-        <output
-          aria-atomic="true"
-          className={
-            notice || provisionalBoard
-              ? "text-sm font-medium text-primary"
-              : "sr-only"
-          }
-        >
-          {provisionalBoard && !notice && !moveError
-            ? "Guardando movimiento…"
-            : notice}
-        </output>
-        {moveError ? <Alert variant="destructive">{moveError}</Alert> : null}
-        {board.isPending ? (
-          <output className="text-sm text-muted-foreground">
-            Cargando tablero…
-          </output>
-        ) : null}
-        {board.isError ? (
-          <div className="grid gap-3">
-            <Alert variant="destructive">
-              {requestErrorMessage(board.error)}
-            </Alert>
-            <Button
-              className="justify-self-start"
-              onClick={() => {
-                void board.refetch();
-              }}
-              type="button"
-              variant="outline"
-            >
-              Reintentar
-            </Button>
-          </div>
-        ) : null}
+        <BoardFeedback
+          boardError={board.error}
+          fetching={board.isFetching}
+          hasBoard={Boolean(board.data)}
+          logoutError={logoutError}
+          moveConflict={moveConflict}
+          moveError={moveError}
+          moving={Boolean(provisionalBoard)}
+          notice={notice}
+          online={online}
+          onRefresh={refreshBoard}
+          onResolveMoveConflict={async () => {
+            if (await refreshBoard()) {
+              setMoveError(null);
+              createButton.current?.focus();
+            }
+          }}
+          pending={pending}
+        />
         {visibleBoard ? (
           <BoardColumns
             board={visibleBoard}
             containerRef={columnsContainer}
-            movementDisabled={pending || Boolean(provisionalBoard)}
+            detailDisabled={!online || pending}
+            movementDisabled={!online || pending || Boolean(provisionalBoard)}
             onMove={(move, trigger) => {
               void submitMove(move, trigger);
             }}
             onOpen={(task, trigger) => {
+              if (!navigator.onLine) {
+                return;
+              }
               previousFocus.current = trigger;
               setNotice("");
-              setMoveError("");
+              if (!moveConflict) {
+                setMoveError(null);
+              }
               setView(task);
             }}
           />
@@ -266,7 +323,16 @@ export const BoardPage = ({
       </div>
       {view ? (
         <TaskDialog
+          online={online}
           onClose={() => setView(null)}
+          onRefreshAfterUnavailable={async () => {
+            const refreshed = await refreshBoard();
+            if (refreshed) {
+              previousFocus.current = null;
+              setView(null);
+            }
+            return refreshed;
+          }}
           onSave={save}
           onUnauthorized={onUnauthorized}
           pending={pending}
