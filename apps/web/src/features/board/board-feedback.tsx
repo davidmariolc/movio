@@ -1,8 +1,12 @@
+import { useEffect, useState } from "react";
+
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 
 import { requestErrorMessage } from "../auth/auth-api";
 import { offlineMessage } from "./board-connection";
+
+const moveAnnouncementDelayMs = 350;
 
 export const BoardFeedback = ({
   boardError,
@@ -31,6 +35,20 @@ export const BoardFeedback = ({
   onResolveMoveConflict: () => Promise<void>;
   pending: boolean;
 }) => {
+  const [announcedMoveError, setAnnouncedMoveError] = useState<unknown>(null);
+  useEffect(() => {
+    if (!moveError || moving) {
+      return;
+    }
+    // Let focus return to the restored card before updating its live message.
+    const timer = window.setTimeout(
+      () => setAnnouncedMoveError(moveError),
+      moveAnnouncementDelayMs
+    );
+    return () => window.clearTimeout(timer);
+  }, [moveError, moving]);
+
+  const moveErrorMessage = moveError ? requestErrorMessage(moveError) : "";
   const status =
     moving && !moveError ? notice || "Guardando movimiento…" : notice;
   const refreshDisabled = !online || pending || fetching;
@@ -40,16 +58,23 @@ export const BoardFeedback = ({
       {logoutError ? (
         <Alert variant="destructive">{requestErrorMessage(logoutError)}</Alert>
       ) : null}
-      {online ? null : <Alert>{offlineMessage}</Alert>}
+      <Alert aria-atomic="true" className={online ? "sr-only" : undefined}>
+        {online ? null : offlineMessage}
+      </Alert>
       <output
         aria-atomic="true"
         className={status ? "text-sm font-medium text-primary" : "sr-only"}
       >
         {status}
       </output>
+      <div aria-atomic="true" className="sr-only" role="alert">
+        {moveError === announcedMoveError ? moveErrorMessage : ""}
+      </div>
       {moveError ? (
         <div className="grid gap-2">
-          <Alert variant="destructive">{requestErrorMessage(moveError)}</Alert>
+          <Alert aria-hidden="true" variant="destructive">
+            {moveErrorMessage}
+          </Alert>
           {moveConflict ? (
             <Button
               className="justify-self-start"

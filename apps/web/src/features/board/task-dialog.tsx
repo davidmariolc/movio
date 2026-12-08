@@ -300,7 +300,9 @@ export const TaskDialog = ({
           }}
           role={deleting ? "alertdialog" : "dialog"}
         >
-          {online ? null : <Alert>{offlineMessage}</Alert>}
+          <Alert aria-atomic="true" className={online ? "sr-only" : undefined}>
+            {online ? null : offlineMessage}
+          </Alert>
           {task ? (
             <TaskDetails
               deleting={deleting}

@@ -5,6 +5,8 @@ import { join } from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import { type APIRequestContext, type Locator, type Page, expect, test } from "@playwright/test";
 
+import { measureBoard } from "../board-performance";
+
 const mailpitUrl = process.env.MOVIO_MAILPIT_URL;
 const password = "Contraseña sintética para Movio 🔐";
 
@@ -153,6 +155,26 @@ const login = async (page: Page, email: string, currentPassword = password) => {
   await page.getByRole("button", { name: "Iniciar sesión" }).click();
 };
 
+if (process.env.MOVIO_PERFORMANCE === "1") {
+  test("mide el tablero con 500 tareas y conserva estado y orden", async ({ baseURL, browser, browserName, page, request }, info) => {
+    test.skip(browserName !== "chromium" || !mailpitUrl || !baseURL, "El muestreo usa Chromium y Mailpit.");
+    if (!baseURL) {
+      throw new Error("Falta la URL base de pruebas.");
+    }
+    test.setTimeout(900_000);
+    const email = await verifiedAccount(page, request);
+    await login(page, email);
+    await expect(page.getByRole("heading", { name: "Tu tablero" })).toBeVisible();
+    const result = await measureBoard(browser, page, baseURL);
+    const body = JSON.stringify(result, null, 2);
+    await info.attach("rendimiento", { body, contentType: "application/json" });
+    console.log(body);
+    expect(result.results.flatMap(({ profile, summary }) =>
+      summary.filter(({ exceeded }) => exceeded > 0).map(({ operation, maximum }) => ({ profile, operation, maximum }))
+    )).toEqual([]);
+  });
+}
+
 const createTask = async (page: Page, title: string) => {
   await page.getByRole("button", { name: "Nueva tarea" }).click();
   const dialog = page.getByRole("dialog", { name: "Nueva tarea" });
@@ -214,7 +236,7 @@ test("reconecta con el borrador abierto y recupera un alta cuya respuesta se per
     await route.abort("connectionreset");
   }, { times: 1 });
   await save.click();
-  await expect(dialog.getByRole("alert")).toContainText("No pudimos confirmar el guardado");
+  await expect(dialog.getByRole("alert").filter({ hasText: "No pudimos confirmar el guardado" })).toBeVisible();
   await expect(page.getByText("Tarea creada.", { exact: true })).toHaveCount(0);
   await expect(title).toHaveValue("Borrador conservado");
   await expect(description).toHaveValue("Descripción conservada");
@@ -273,7 +295,7 @@ test("recupera movimientos y ediciones desactualizados desde dos sesiones", asyn
     await up.focus();
     await page.keyboard.press("Enter");
     expect((await conflict).status()).toBe(409);
-    await expect(page.getByRole("alert")).toContainText("La posición ya no está disponible");
+    await expect(page.getByRole("alert").filter({ hasText: "La posición ya no está disponible" })).toBeVisible();
     await expect(pendingTitles).toHaveText(["Última edición", "Referencia", "Tarea a mover"]);
     await expect(pending.getByText("3 tareas", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Actualizar tablero" }).click();
@@ -293,7 +315,7 @@ test("recupera movimientos y ediciones desactualizados desde dos sesiones", asyn
     const missing = page.waitForResponse((response) => response.request().method() === "PUT");
     await stale.getByRole("button", { name: "Guardar tarea" }).click();
     expect((await missing).status()).toBe(404);
-    await expect(stale.getByRole("alert")).toContainText("Esta tarea ya no está disponible");
+    await expect(stale.getByRole("alert").filter({ hasText: "Esta tarea ya no está disponible" })).toBeVisible();
     await expect(stale.getByLabel("Título")).toHaveValue("Edición posterior al borrado");
     await stale.getByRole("button", { name: "Actualizar tablero" }).click();
     await expect(stale).toBeHidden();
@@ -391,10 +413,21 @@ const savedMovement = (page: Page) =>
     response.request().method() === "PATCH" && response.url().endsWith("/move")
   );
 
+const nextFrame = (page: Page) =>
+  page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+
+const movePointer = async (page: Page, start: { x: number; y: number }, x: number, y: number) => {
+  // Leave a frame between pointer events so the browser can apply each drag position.
+  for (let step = 1; step <= 12; step += 1) {
+    await page.mouse.move(start.x + (x - start.x) * step / 12, start.y + (y - start.y) * step / 12);
+    await nextFrame(page);
+  }
+};
+
 const startDrag = async (page: Page, title: string) => {
-  const handle = page.getByRole("listitem")
-    .filter({ has: page.getByRole("button", { name: title, exact: true }) })
-    .locator("[data-drag-handle]");
+  const card = page.getByRole("listitem")
+    .filter({ has: page.getByRole("button", { name: title, exact: true }) });
+  const handle = card.locator("[data-drag-handle]");
   await handle.scrollIntoViewIfNeeded();
   const point = await handle.boundingBox();
   if (!point) {
@@ -402,22 +435,26 @@ const startDrag = async (page: Page, title: string) => {
   }
   await page.mouse.move(point.x + point.width / 2, point.y + point.height / 2);
   await page.mouse.down();
+  await page.mouse.move(point.x + point.width / 2 + 6, point.y + point.height / 2);
+  await expect(card.locator(".opacity-50")).toBeVisible();
+  return { x: point.x + point.width / 2 + 6, y: point.y + point.height / 2 };
 };
 
 const dropCard = async (page: Page, title: string, target: Locator, offset: number) => {
-  await startDrag(page, title);
+  const start = await startDrag(page, title);
   const point = await target.boundingBox();
   if (!point) {
     throw new Error("No se encontró el destino del arrastre.");
   }
-  await page.mouse.move(point.x + point.width / 2, point.y + offset, { steps: 12 });
+  await movePointer(page, start, point.x + point.width / 2, point.y + offset);
+  await expect(target.locator("xpath=ancestor-or-self::section[1]")).toHaveClass(/\bborder-primary\b/u);
   const saved = savedMovement(page);
   await page.mouse.up();
   expect((await saved).ok()).toBe(true);
   await expect(page.getByText("Movimiento guardado.")).toBeVisible();
 };
 
-test("mueve y reordena tarjetas con selector, arrastre y teclado", async ({ page, request }) => {
+test("mueve y reordena tarjetas con selector, arrastre y teclado", async ({ browserName, page, request }) => {
   test.skip(!mailpitUrl, "Define MOVIO_MAILPIT_URL para incluir el flujo de tablero.");
   const email = await verifiedAccount(page, request);
   await login(page, email);
@@ -481,21 +518,19 @@ test("mueve y reordena tarjetas con selector, arrastre y teclado", async ({ page
   if (!point) {
     throw new Error("No se encontró la columna Pendiente.");
   }
-  await startDrag(page, fourth);
-  await page.mouse.move(point.x + 40, point.y + 90, { steps: 10 });
+  await movePointer(page, await startDrag(page, fourth), point.x + 40, point.y + 90);
   await expect(pending.getByText("1 tarea", { exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
   await page.mouse.up();
   await expect(pending.getByText("0 tareas", { exact: true })).toBeVisible();
-  await startDrag(page, fourth);
-  await page.mouse.move(18, 18, { steps: 10 });
+  await movePointer(page, await startDrag(page, fourth), 18, 18);
+  await expect(page.locator("[data-column-status].border-primary")).toHaveCount(0);
   await page.mouse.up();
   const samePosition = await lastTask.boundingBox();
   if (!samePosition) {
     throw new Error("No se encontró la tarjeta en su posición original.");
   }
-  await startDrag(page, fourth);
-  await page.mouse.move(samePosition.x + samePosition.width / 2, samePosition.y + 30, { steps: 10 });
+  await movePointer(page, await startDrag(page, fourth), samePosition.x + samePosition.width / 2, samePosition.y + 30);
   await page.mouse.up();
   await expect(titles(completed)).toHaveText([third, second, fourth]);
   const detailTrigger = completed.getByRole("button", { name: fourth, exact: true });
@@ -535,7 +570,9 @@ test("mueve y reordena tarjetas con selector, arrastre y teclado", async ({ page
   await expect(page.getByRole("heading", { name: "Iniciar sesión" })).toBeVisible();
   await login(page, email);
   await expect(titles(completed)).toHaveText([third, edited, fourth]);
-  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  if (browserName === "chromium") {
+    expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  }
 
   const movePattern = "**/api/v1/tasks/*/move";
   await page.route(movePattern, async (route) => {
@@ -547,10 +584,12 @@ test("mueve y reordena tarjetas con selector, arrastre y teclado", async ({ page
   const blocked = page.getByRole("button", { name: `Subir ${edited}` });
   await blocked.focus();
   await page.keyboard.press("Enter");
-  await expect(page.getByRole("alert")).toHaveText("La posición ya no está disponible.");
+  await expect(page.getByRole("alert").filter({ hasText: "La posición ya no está disponible." })).toBeVisible();
   await expect(titles(completed)).toHaveText([third, edited, fourth]);
   await expect(blocked).toBeFocused();
-  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  if (browserName === "chromium") {
+    expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  }
   await page.unroute(movePattern);
 
   await page.setViewportSize({ width: 390, height: 844 });
@@ -565,7 +604,63 @@ test("mueve y reordena tarjetas con selector, arrastre y teclado", async ({ page
   await completed.scrollIntoViewIfNeeded();
   await expect(titles(completed)).toHaveText([third, edited, fourth, first]);
   await expect(completed.getByText("4 tareas", { exact: true })).toBeInViewport();
-  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  if (browserName === "chromium") {
+    expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  }
+});
+
+test.describe("Validación de dispositivos", () => {
+  for (const { name, width, height } of [
+    { name: "tablet", width: 768, height: 1024 },
+    { name: "móvil", width: 390, height: 844 },
+  ]) {
+    test(`gestiona tareas con entrada táctil en ${name}`, async ({ browser, browserName, baseURL, request }) => {
+      test.skip(browserName !== "chromium" || !mailpitUrl, "El perfil táctil usa Chromium y Mailpit.");
+      const touch = await browser.newContext({ baseURL, viewport: { width, height }, hasTouch: true });
+      try {
+        const page = await touch.newPage();
+        const email = await verifiedAccount(page, request);
+        await login(page, email);
+        await page.getByRole("button", { name: "Nueva tarea" }).tap();
+        const title = page.getByLabel("Título");
+        await title.fill("Tarea táctil");
+        await page.getByRole("button", { name: "Guardar tarea" }).tap();
+        const pending = page.getByRole("region", { name: "Pendiente" });
+        await pending.getByRole("button", { name: "Tarea táctil", exact: true }).tap();
+        await page.getByRole("button", { name: "Editar tarea" }).tap();
+        await title.fill("Tarea táctil editada");
+        await page.getByRole("button", { name: "Guardar tarea" }).tap();
+        const selector = pending.getByRole("combobox", { name: "Estado de Tarea táctil editada" });
+        await selector.selectOption("completed");
+        await expect(page.getByText("Movimiento guardado.")).toBeVisible();
+
+        const completed = page.getByRole("region", { name: "Finalizada" });
+        const moved = completed.getByRole("button", { name: "Tarea táctil editada", exact: true });
+        await moved.tap();
+        if (name === "móvil") {
+          expect(await page.locator("[data-board-columns]").evaluate(({ scrollLeft }) => scrollLeft)).toBeGreaterThan(0);
+        }
+        await page.getByRole("button", { name: "Eliminar tarea" }).tap();
+        await page.getByRole("button", { name: "Confirmar eliminación" }).tap();
+        await expect(page.getByText("Tarea eliminada.")).toBeVisible();
+        await page.reload();
+        await expect(completed.getByText("0 tareas", { exact: true })).toBeVisible();
+      } finally {
+        await touch.close();
+      }
+    });
+  }
+});
+
+test("comprueba con axe los formularios de cuenta", async ({ browserName, page }) => {
+  test.skip(browserName !== "chromium", "La revisión con axe usa Chromium.");
+  for (const path of ["/registro", "/iniciar-sesion", "/verificar-correo", "/recuperar-contrasena"]) {
+    const response = await page.goto(path);
+    expect(response?.ok()).toBe(true);
+    expect(new URL(page.url()).pathname).toBe(path);
+    await expect(page.getByRole("textbox", { name: "Correo electrónico" })).toBeVisible();
+    expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  }
 });
 
 test("cierra solo la sesión actual y al recuperar revoca las dos sesiones abiertas", async ({
@@ -626,13 +721,14 @@ test("cierra solo la sesión actual y al recuperar revoca las dos sesiones abier
 });
 
 test("recupera la sesión al reabrir el mismo perfil y vuelve al acceso al recibir 401", async ({
-  baseURL, channel, page, playwright, request,
+  baseURL, browserName, channel, page, playwright, request,
 }) => {
   test.skip(!mailpitUrl, "Define MOVIO_MAILPIT_URL para incluir el flujo de cuenta.");
   const email = await verifiedAccount(page, request);
   const profile = await mkdtemp(join(tmpdir(), "movio-playwright-"));
   try {
-    const initial = await playwright.chromium.launchPersistentContext(profile, { baseURL, channel });
+    const browserType = playwright[browserName];
+    const initial = await browserType.launchPersistentContext(profile, { baseURL, channel });
     try {
       const tab = await initial.newPage();
       await login(tab, email);
@@ -640,7 +736,7 @@ test("recupera la sesión al reabrir el mismo perfil y vuelve al acceso al recib
     } finally {
       await initial.close();
     }
-    const reopened = await playwright.chromium.launchPersistentContext(profile, { baseURL, channel });
+    const reopened = await browserType.launchPersistentContext(profile, { baseURL, channel });
     try {
       const tab = await reopened.newPage();
       await tab.goto("/tablero");

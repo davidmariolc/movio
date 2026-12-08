@@ -199,8 +199,8 @@ test("mantiene el tablero al fallar el cierre y sale cuando el servidor lo confi
     expect.objectContaining({ method: "POST" })
   );
   fireEvent.click(logout);
-  const connectionError = await screen.findByRole("alert");
-  expect(connectionError.textContent).toContain("No pudimos conectar");
+  const connectionError = await screen.findByText(/No pudimos conectar/u);
+  expect(connectionError.getAttribute("role")).toBe("alert");
   expect(screen.getByRole("heading", { name: "Tu tablero" })).toBeTruthy();
   fetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
   fireEvent.click(logout);

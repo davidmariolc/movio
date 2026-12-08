@@ -403,9 +403,17 @@ test("restaura estado, orden y contadores cuando el movimiento falla", async () 
   const selector = await screen.findByRole("combobox", {
     name: `Estado de ${first.title}`,
   });
+  const existingAlerts = screen.getAllByRole("alert");
+  expect(existingAlerts.every((alert) => !alert.textContent)).toBe(true);
   selector.focus();
   fireEvent.change(selector, { target: { value: "completed" } });
-  await screen.findByText("La posición ya no está disponible.");
+  await waitFor(() =>
+    expect(
+      existingAlerts.some(
+        (alert) => alert.textContent === "La posición ya no está disponible."
+      )
+    ).toBe(true)
+  );
   const pending = within(screen.getByRole("region", { name: "Pendiente" }));
   expect(pending.getByText("2")).toBeTruthy();
   expect(pending.getAllByRole("listitem")[0]?.textContent).toContain(
@@ -521,9 +529,11 @@ test.each(["alta", "edición"])(
 
     fill("Título", "Borrador local");
     fill(/Descripción/u, "Descripción local");
-    setNetwork(false);
     const dialog = within(screen.getByRole("dialog"));
-    expect(dialog.getByRole("alert").textContent).toMatch(/sin conexión/u);
+    const offlineAlert = dialog.getByRole("alert");
+    expect(offlineAlert.textContent).toBe("");
+    setNetwork(false);
+    expect(dialog.getByText(/sin conexión/u)).toBe(offlineAlert);
     expect(within(pending).getByText("1")).toBeTruthy();
     expect(
       dialog.getByRole<HTMLButtonElement>("button", { name: "Guardar tarea" })
@@ -739,8 +749,10 @@ test("ofrece actualizar tras el 409 y calcula otra referencia al repetir el movi
     name: "Actualizar tablero",
   });
   const pending = within(screen.getByRole("region", { name: "Pendiente" }));
-  expect(screen.getByRole("alert").textContent).toContain(
-    "La posición ya no está disponible."
+  await waitFor(() =>
+    expect(
+      screen.getAllByRole("alert").map((alert) => alert.textContent)
+    ).toContain("La posición ya no está disponible.")
   );
   expect(pending.getByText("3")).toBeTruthy();
   expect(pending.getAllByRole("listitem")[2]?.textContent).toContain(
@@ -801,8 +813,8 @@ test("mantiene el editor tras el 404 y lo cierra solo al actualizar el tablero",
   fill("Título", "Edición desactualizada");
   submit();
   const dialog = within(screen.getByRole("dialog"));
-  const alert = await dialog.findByRole("alert");
-  expect(alert.textContent).toContain("Esta tarea ya no está disponible.");
+  const alert = await dialog.findByText("Esta tarea ya no está disponible.");
+  expect(alert.getAttribute("role")).toBe("alert");
   const refresh = dialog.getByRole("button", { name: "Actualizar tablero" });
   expect(dialog.queryByRole("button", { name: "Guardar tarea" })).toBeNull();
   fireEvent.click(refresh);
